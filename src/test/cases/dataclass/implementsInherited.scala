@@ -10,7 +10,7 @@ abstract class Base(val id: Long) {
 }
 
 @data class Foo(n: Int, label: String) extends Base(0L) with HasN {
-  def all: String = describe + label + id  // ide-only-error: the written parameter and its rewritten copy are both in scope
+  def all: String = describe + label + id
 }
 
 object Use {

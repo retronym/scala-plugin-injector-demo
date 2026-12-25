@@ -5,7 +5,7 @@ import optimus.platform.storable._
 
 @event class Happened(val what: String, n: Int = 1) {
   def shout: String = what.toUpperCase
-  def twice: Int = n * 2 // ide-only-error: the written parameter and its rewritten copy are both in scope
+  def twice: Int = n * 2
 }
 
 object Use {

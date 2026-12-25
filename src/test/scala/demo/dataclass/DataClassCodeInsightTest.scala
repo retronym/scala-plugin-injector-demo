@@ -60,12 +60,8 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
   def testResolveOutside(): Unit =
     assertEquals(Seq(Parameter), targetsAtCaret(Header + s"object Use { val foo: Foo = ???; foo.${Caret}n }"))
 
-  /**
-   * Should be one target. With `rewriteConstructorParameters` the class body sees the written parameter and
-   * the rewritten one.
-   */
-  def testKnownLimitation_bareReferenceInBodyHasTwoTargets(): Unit =
-    assertEquals(Seq(Parameter, Parameter), targetsAtCaret(
+  def testBareReferenceInBody(): Unit =
+    assertEquals(Seq(Parameter), targetsAtCaret(
       s"""import dataclass.data
          |@data class Foo(n: Int, s: String) { def m = ${Caret}n }
          |"""))
@@ -82,15 +78,14 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
          |@data class Foo(n: Int, s: String) { def m(other: Foo) = other.${Caret}n }
          |"""))
 
-  def testKnownLimitation_referenceInNestedClassHasTwoTargets(): Unit =
-    assertEquals(Seq(Parameter, Parameter), targetsAtCaret(
+  def testReferenceInNestedClass(): Unit =
+    assertEquals(Seq(Parameter), targetsAtCaret(
       s"""import dataclass.data
          |@data class Foo(n: Int, s: String) { class Inner { def m = ${Caret}n } }
          |"""))
 
-  /** Should be `Int`. */
-  def testKnownLimitation_bareReferenceInBodyHasNoType(): Unit =
-    assertEquals("<no type>", typeOfSelection(
+  def testBareReferenceInBodyHasType(): Unit =
+    assertEquals("Int", typeOfSelection(
       """import dataclass.data
         |@data class Foo(n: Int, s: String) { def m = <selection>n</selection> }
         |"""))
@@ -118,18 +113,13 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
     case _ => s"not in a file: ${describe(element)}"
   }
 
-  // -- known limitations --------------------------------------------------------------------------
-  //
-  // Each of these asserts what the IDE does today, which is not what scalac does. The comment says what
-  // the right answer would be.
+  // -- usages and navigation ---------------------------------------------------------------------
 
   /**
-   * Should find all six: three in the body, `foo.n`, the named argument of `Foo(n = 1, ...)` and, because the
-   * setter is linked to the parameter with `sourceElement`, `foo.withN`.
-   * The named argument is missed: it refers to the parameter of the injected `apply`, and `sourceElement` links
-   * members, not their parameters. Rename on the field leaves such arguments behind.
+   * Three in the body, `foo.n`, the named argument of the injected `apply`, and `foo.withN`, because the setter
+   * is linked to the parameter with `sourceElement`.
    */
-  def testKnownLimitation_usagesOfTheParameterMissNamedArgumentsOfInjectedApply(): Unit = {
+  def testUsagesOfTheParameter(): Unit = {
     configure(
       s"""import dataclass.data
          |@data class Foo(${Caret}n: Int, s: String) {
@@ -150,7 +140,7 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
       .sortBy(_.getElement.getTextOffset)
       .map(_.getElement.getParent.getText)
     assertEquals(
-      Seq("def bare = n", "def viaThis = this.n", "def viaOther(other: Foo) = other.n", "val field = foo.n", "foo.withN(2)"),
+      Seq("def bare = n", "def viaThis = this.n", "def viaOther(other: Foo) = other.n", "val field = foo.n", "n = 1", "foo.withN(2)"),
       usages)
   }
 
@@ -161,9 +151,8 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
   def testApplyLeadsToTheConstructor(): Unit =
     assertEquals(Seq("ScPrimaryConstructor Foo"), declarationsAtCaret(Header + s"object Use { val foo = Foo.app${Caret}ly(1, \"\") }"))
 
-  /** Should be the constructor as well: `Foo(...)` without `.apply` leads to the class, the link of `apply` is not used. */
-  def testKnownLimitation_applyWithoutItsNameLeadsToTheClass(): Unit =
-    assertEquals(Seq("ScClass Foo"), declarationsAtCaret(Header + s"object Use { val foo = ${Caret}Foo(1, \"\") }"))
+  def testApplyWithoutItsNameLeadsToTheConstructor(): Unit =
+    assertEquals(Seq("ScPrimaryConstructor Foo"), declarationsAtCaret(Header + s"object Use { val foo = ${Caret}Foo(1, \"\") }"))
 
   def testClassIsFinal(): Unit = {
     configure(Header)
