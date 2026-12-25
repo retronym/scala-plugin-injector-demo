@@ -11,12 +11,10 @@ import com.intellij.openapi.vfs.{JarFileSystem, VirtualFile}
 import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.testFramework.fixtures.{DefaultLightProjectDescriptor, LightJavaCodeInsightFixtureTestCase}
 import com.intellij.testFramework.{LightProjectDescriptor, PsiTestUtil}
-import org.jetbrains.plugins.scala.lang.psi.api.base.ScReference
 import org.jetbrains.plugins.scala.lang.psi.api.expr.ScExpression
 import org.jetbrains.plugins.scala.lang.psi.api.statements.{ScFunction, ScValueOrVariable}
 import org.jetbrains.plugins.scala.lang.psi.api.toplevel.typedef.{ScMember, ScTypeDefinition}
-import org.jetbrains.plugins.scala.lang.psi.types.result.TypeResult
-import org.jetbrains.plugins.scala.lang.psi.impl.toplevel.typedef.SyntheticMembersInjector
+import org.jetbrains.plugins.scala.lang.psi.impl.toplevel.typedef.{InjectedTextProblems, SyntheticMembersInjector}
 import org.jetbrains.plugins.scala.lang.psi.types.{Context, TypePresentationContext}
 import org.jetbrains.plugins.scala.project.{ScalaLibraryProperties, ScalaLibraryType}
 
@@ -131,40 +129,40 @@ abstract class ScalaFixtureTestCase(protected val config: KitConfig) extends Lig
    * their companions. The IDE shows errors of physical files only, so a mistake in injected text is otherwise
    * seen at best as a wrong type somewhere else.
    *
-   * Reported: a reference in injected text that does not resolve, a member whose type cannot be computed, and a
-   * member without a written type whose type is `Nothing`, which is what a body with an error is given.
-   * Not reported, because only the annotator of the Scala plugin knows them and it runs on files: type
-   * mismatches, wrong arguments, missing implicits.
+   * These are the errors of the plugin's annotator over the injected members, and one check of the kit's own:
+   * a member without a written type whose type is `Nothing`. That is the type a body with an unresolved
+   * reference is given, and it is not an annotator error.
    */
   protected def injectedTextProblems(): Seq[String] = {
     val written    = PsiTreeUtil.findChildrenOfType(myFixture.getFile, classOf[ScTypeDefinition]).asScala.toSeq
     val companions = written.flatMap(_.fakeCompanionModule)
-    for {
-      owner   <- written ++ companions
-      member  <- (owner.syntheticMethods ++ owner.syntheticMembers ++ owner.syntheticTypeDefinitions).distinct
-      problem <- problemsOf(member)
-    } yield s"injected into ${owner.getClass.getSimpleName.stripSuffix("Impl").stripPrefix("Sc").toLowerCase} ${owner.name}: `${firstLine(member)}`: $problem"
+    val owners     = written ++ companions
+    val annotator  = owners.flatMap(InjectedTextProblems.in).filterNot(knownFalsePositive).map(_.toString)
+    val nothing = for {
+      owner  <- owners
+      member <- (owner.syntheticMethods ++ owner.syntheticMembers).distinct
+      if inferredNothing(member)
+    } yield s"injected into ${owner.name}: `${firstLine(member)}`: its type is Nothing and none is written"
+    (annotator ++ nothing).distinct
   }
 
-  private def problemsOf(member: ScMember): Seq[String] = {
-    val all = PsiTreeUtil.findChildrenOfType(member, classOf[ScReference]).asScala.toSeq
-      .filter(_.multiResolveScala(false).isEmpty)
-    // A reference whose qualifier does not resolve does not resolve either, and what follows the first failure
-    // is usually a consequence of it: report the innermost, first one.
-    val unresolved = all.filterNot(outer => all.exists(inner => (inner ne outer) && PsiTreeUtil.isAncestor(outer, inner, true)))
-      .sortBy(_.getTextRange.getStartOffset).headOption.toSeq
-      .map(r => s"`${r.getText}` does not resolve")
-    def typed(result: TypeResult, written: Boolean): Option[String] = result match {
-      case Left(_)                             => Some("has no type")
-      case Right(tpe) if !written && tpe.isNothing => Some("its type is Nothing and none is written, so its body probably has an error")
-      case _                                   => None
-    }
-    val tpe = member match {
-      case f: ScFunction if !f.isConstructor => typed(f.returnType, f.returnTypeElement.isDefined)
-      case v: ScValueOrVariable              => typed(v.`type`(), v.typeElement.isDefined)
-      case _                                 => None
-    }
-    (unresolved ++ tpe).distinct
+  /**
+   * Annotator checks that depend on where a member is written, which injected text is not: a modifier is judged
+   * by the parent of the member, and an auxiliary constructor by its offset against the offset of the constructor
+   * it calls, which are offsets in two different files.
+   * scalac accepts the same text written in the class.
+   */
+  protected def knownFalsePositive(problem: InjectedTextProblems.Problem): Boolean =
+    problem.message.endsWith("modifier is not allowed here") ||
+      problem.message == "Called constructor's definition must precede calling constructor's definition"
+
+  protected def unfilteredInjectedTextProblems(owner: ScTypeDefinition): Seq[String] =
+    InjectedTextProblems.in(owner).map(_.toString)
+
+  private def inferredNothing(member: ScMember): Boolean = member match {
+    case f: ScFunction if !f.isConstructor => f.returnTypeElement.isEmpty && f.returnType.exists(_.isNothing)
+    case v: ScValueOrVariable              => v.typeElement.isEmpty && v.`type`().exists(_.isNothing)
+    case _                                 => false
   }
 
   /** Type of the expression covering the given range of the configured file. */
