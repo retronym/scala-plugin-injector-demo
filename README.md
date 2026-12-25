@@ -421,7 +421,7 @@ The packaged plugin is then `target/plugin/Scala` in that checkout. Remove `targ
 
 The build finds the snapshot in one of two ways:
 
-- `scalaPluginDir` in [build.sbt](build.sbt) holds the path of the plugin directory. The committed value is the path on the machine the demo was developed on and has to be changed.
+- `scalaPluginDir` in [build.sbt](build.sbt) holds the path of the plugin directory. The committed value is `~/.ScalaPluginIU/injector-hook-builds/<commit>/Scala`; copy the packaged plugin there or change it.
 - The environment variable `SCALA_PLUGIN_DIR` overrides it.
 
 ```bash
@@ -601,3 +601,7 @@ The build adds its own:
 -Ddemo.optimus.plugin.classpath=...   the entity plugin and what it needs; empty without a checkout
 -Ddemo.optimus.staging.classpath=...  its staging half, which must also be on the compilation classpath
 ```
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).
