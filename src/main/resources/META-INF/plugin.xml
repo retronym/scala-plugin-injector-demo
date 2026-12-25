@@ -1,0 +1,14 @@
+<idea-plugin>
+    <id>io.github.retronym.data-class-injector-demo</id>
+    <name>data-class support (SyntheticMembersInjector demo)</name>
+    <version>0.1.0</version>
+    <vendor>retronym</vendor>
+    <description>Teaches the Scala plugin what the @data macro annotation of data-class adds to a class.</description>
+    <idea-version since-build="253"/>
+
+    <depends>org.intellij.scala</depends>
+
+    <extensions defaultExtensionNs="org.intellij.scala">
+        <syntheticMemberInjector implementation="demo.dataclass.DataClassInjector"/>
+    </extensions>
+</idea-plugin>
