@@ -373,7 +373,7 @@ What stands out against `@data`: most of what this plugin does before typer is a
 
 ## With the extended hook
 
-This branch (`extended-hook`) builds against a snapshot of the Scala plugin whose `SyntheticMembersInjector` has more methods (retronym/intellij-scala PR 22, commit `dec9296825`), instead of the released plugin. `scalaPluginDir` in [build.sbt](build.sbt) names the packaged plugin directory; the environment variable `SCALA_PLUGIN_DIR` overrides it. The sections above describe the released hook and are kept as written; this section says what changed. All suites pass against the snapshot.
+This branch (`extended-hook`) builds against a snapshot of the Scala plugin whose `SyntheticMembersInjector` has more methods (retronym/intellij-scala PR 22, commit `571b93a35f`), instead of the released plugin. `scalaPluginDir` in [build.sbt](build.sbt) names the packaged plugin directory; the environment variable `SCALA_PLUGIN_DIR` overrides it. The sections above describe the released hook and are kept as written; this section says what changed. All suites pass against the snapshot.
 
 | New method | `@data` | Optimus |
 |---|---|---|
@@ -391,48 +391,50 @@ This branch (`extended-hook`) builds against a snapshot of the Scala plugin whos
 | | Limitation | Released hook | Extended hook | Pinned by |
 |---|---|---|---|---|
 | 1 | Parameter and injected member both in scope in the class body | three strategies, each wrong inside or outside the class | fixed by `promotedParameters` | `FieldStrategyTest`; cases `insideBody`, `implementsInherited`, `nestedClass`, `twoParameterLists` |
-| 2 | No link from an injected member to the source | navigation ends at the class; usages of the parameter miss everything outside | field references resolve to the parameter; Go to Declaration on a setter leads to the parameter, on `Foo.apply(...)` and `Foo(...)` to the constructor; usages of the parameter include `foo.n`, `foo.withN` and the named arguments of `apply` and of the setter. Left: see "Rename" and "`getNavigationElement`" below | `DataClassCodeInsightTest` |
+| 2 | No link from an injected member to the source | navigation ends at the class; usages of the parameter miss everything outside | field references resolve to the parameter; Go to Declaration on a setter leads to the parameter, on `Foo.apply(...)` and `Foo(...)` to the constructor; usages of the parameter include `foo.n`, `foo.withN` and the named arguments of `apply`, of the constructor and of the setter; Rename follows all of them. Left: the setter keeps its name on Rename, and `getNavigationElement`, both below | `DataClassCodeInsightTest` |
 | 3 | The class is not final | no error on `class Sub extends Foo(1, "")` | fixed: `Illegal inheritance from final class 'Foo'` | case `isFinal`, `testClassIsFinal` |
 | 4 | `@data` matched by simple name | choice of the injector | unchanged | case `unrelatedAnnotation` |
 | 5 | Constructor keeps its default arguments | no error on `new Foo(s = "")` | fixed. `@since` keeps shorter argument lists valid; those are injected constructors | cases `applyHasNoDefaults`, `since` |
 
 ### What the hook can express for Optimus, released and extended
 
-Rows not listed are unchanged from the table above (1 to 11, 14, 15 and 20 to 25).
+Rows not listed are unchanged from the table above (1 to 4, 15, 20 to 22 and 25). Rows 8, 11, 23 and 24 need nothing beyond the released hook; they were added on this branch because the check on injected text made them cheap to get right.
 
 | | What the compiler plugin does | Released hook | Extended hook | Pinned by |
 |---|---|---|---|---|
 | 6, 7, 9, 10 | Descriptors and key accessors on the companion | expressible, navigation ends at the class | Go to Declaration leads to the member or parameter; usages of a `@key` parameter include `Animal.get`, `Animal.getOption` and `Animal.name` | `OptimusNavigationTest` |
 | 5, 14 | `apply`, `uniqueInstance` | expressible, navigation ends at the class | Go to Declaration leads to the primary constructor | `OptimusNavigationTest` |
+| 8 | Nested entity: descriptors on the outermost type named `I1_I2_<member>` | expressible; half done | done for entities nested in objects, any depth, classes and objects (`Outer.Mid_Leaf_size`, `Outer.Mid_Single_one_info`). Not for an entity nested in a class | case `nestedEntity` |
+| 11 | `getTyped`, `getOptionTyped` for a generic keyed entity | expressible; not done | done, with `$queued` forms. scalac gives `Cell.getTyped$queued[Int]("x")` the type `NodeFuture[Cell[A]]` against the stubs, which no case asserts | case `genericKeyedEntity` |
+| 6 | Descriptor types of a generic entity or generic node | wrong: named the type parameter, which is not in scope on the companion | the type parameter is `Any`, as in scalac: `ReallyNontweakablePropertyInfo[Cell[_], List[Any]]` | cases `genericKeyedEntity`, `genericNode` |
 | 12 | `@event`: member `validTime` | expressible | unchanged; still an injected member, because the appended parameter is not a `val` | case `event` |
 | 13 | `@event`: constructor takes `validTime` | workaround: a second, injected constructor | expressible with `rewriteConstructorParameters`; one constructor, too many or wrongly typed arguments are errors on both sides | case `event` |
 | 16 | `@async @givenAnyRuntimeEnv val` outside an entity | half: `x$queued` added, `x` stays a stable val | expressible with `hiddenMembers`; `s.config.type` is an error on both sides | case `asyncLazyVal` |
 | 17 | `A => B @node` is `NodeFunctionN` | not expressible | expressible with `rewriteType`: arities 0 to 2, qualified annotation, `Function1[A, B @node]`, as parameter, result, val, var, alias, type argument, tuple component, class parameter, curried, parameter of a function type, with a type parameter | cases `nodeFunctionType`, `nodeFunctionTypePositions` |
 | 18 | `@key` and `@indexed` members are final | not expressible | expressible with `rewriteModifiers` for defs: `Method 'size' cannot override final member`. See "Final key members" for vals and for the scalac side | case `finalKey` |
-| 19 | The compiler plugin's own errors | not expressible | unchanged | case `pluginErrors` |
+| 19 | The compiler plugin's own errors | not expressible | unchanged | cases `pluginErrors`, `eventAuxiliaryConstructor` |
+| 23 | `@node(exposeArgTypes = true)`: inner trait `f$node` | expressible; not done | done with `injectInners`: `Calc#scaled$node` has `entity` and one member per argument | case `exposeArgTypes` |
+| 24 | `@reified`: `foo$reified` on the companion | expressible; not done | done | case `reified` |
+| 24 | `@backed`: `backed$foo`, `foo_:=`; `@projected`: `foo$md`; events: `x$init` | expressible; not done | not done. The members have fixed types and would be a line each; the scalac side needs stubs of the tweak DSL (`Tweaks`, `:=`) and of `MemberDescriptor`, which were not written | |
 
 ### What still disagrees with scalac
 
-#### Rename of a constructor parameter
+#### A nested class is not in scope inside a block of an injected member
 
 ```scala
-@data class Foo(n: Int, s: String) { def bare = n }
-object Use {
-  val foo: Foo = ???
-  val field = foo.n
-  val made = Foo(n = 1, s = "")
-  val madeNew = new Foo(n = 1, s = "")
-  val set = foo.withN(2)
-  val setNamed = foo.withN(n = 2)
-}
+object O { class C }
+// injected into O:
+val a: C = ???                    // resolves
+val d = (null: C)                 // resolves
+val c = { val x: C = null; 1 }    // `C` does not resolve
+val g = { val x: O.C = null; 1 }  // resolves
 ```
 
-Renaming `n` to `count` renames the parameter, `bare`'s use, `foo.count`, `Foo(count = 1, ...)` and the named argument of the setter. Two lines are wrong afterwards:
+Inside a block in the body of an injected val, a bare reference to a class nested in the same object does not resolve; in the val's type, in an ascription, or qualified it does, and so does a top-level class. scalac has no such text to compile, but the same text written in `O` compiles. It showed as `Outer.Inner_inferred: PropertyInfo0[Any, Nothing]` for a lazily typed descriptor, and the check on injected text named the reference. The injector qualifies the type from the top-level object. Not pinned by a test of its own; removing the qualifier in `nestedPropertyInfos` makes `nestedEntity` fail.
 
-- `foo.withN(2)` becomes `foo.count(2)`, and `foo.withN(n = 2)` becomes `foo.count(count = 2)`. A use of a member that `sourceElement` links to the parameter is rewritten to the parameter's new name. scalac after the rename wants `withCount`; the IDE has no way to know that from the hook. Leaving `withN` alone would keep the call a setter call and give one error per use that names the cause.
-- `new Foo(n = 1, s = "")` keeps `n`. The named argument refers to a parameter of the constructor as rewritten by `rewriteConstructorParameters`, and that parameter is not linked to the written one. A reference search on `n` misses it for the same reason.
+#### Rename of a constructor parameter
 
-Pinned by `testKnownLimitation_renameOfAParameter` and `testKnownLimitation_namedArgumentOfTheRewrittenConstructorIsNotAUsage`.
+Renaming `n` to `count` in `@data class Foo(n: Int, s: String)` renames the parameter, its uses as a field, and the named arguments of `Foo(n = ...)`, `new Foo(n = ...)` and `foo.withN(n = ...)`. `foo.withN` keeps its name; scalac then wants `withCount`, and nothing tells the IDE that the setter's name is derived from the parameter's. Pinned by `testRenameOfAParameter`.
 
 #### `getNavigationElement` of an injected member is the member
 
@@ -467,7 +469,23 @@ The annotator runs on files, and injected text is in none, so the IDE shows no e
 
 On its first run the check found a mistake in the Optimus injector: the descriptor of `@node def generic[A](a: A): Int` was given the type `PropertyInfo1[Generic, A, Int]`, where `A` is not in scope. scalac has `PropertyInfo1[Generic, Any, Int]`, and `List[Any]` for a parameter of type `List[A]`; the injector now does the same (case `genericNode`).
 
-What this cannot see from outside the Scala plugin: type mismatches, wrong argument lists and missing implicits inside injected text, because those are found by the annotator and not by resolving. A hook-side answer would be a way to run the annotator over the injected members of a class and get the messages, at least under test.
+What this cannot see from outside the Scala plugin: type mismatches, wrong argument lists and missing implicits inside injected text, because those are found by the annotator and not by resolving. The kit would replace its own check by one call if the plugin offered this at test time:
+
+```scala
+object SyntheticMembersInjector {
+  /** What the annotator reports, at severity ERROR, inside the members injected into `source`. */
+  def problemsInInjected(source: ScTypeDefinition): Seq[InjectedProblem]
+
+  final case class InjectedProblem(
+    injector: SyntheticMembersInjector, // whose text it is
+    member: ScMember,                   // the injected member, for its text
+    range: TextRange,                   // within member.getText
+    message: String,                    // as the annotator words it
+  )
+}
+```
+
+`source` is a class, trait or object, written or the companion created by `needsCompanionObject`; the result covers `syntheticMethods`, `syntheticMembers`, `syntheticTypeDefinitions` and injected constructors, and the texts of `rewriteType` and `rewriteConstructorParameters` if they can be reached the same way. The kit calls it for every type definition of the case file and its companion and prints `injector`, the member's first line and `message`. A member whose inferred type is `Nothing` because of an error would then be reported by its cause.
 
 ### What went wrong on the way
 
