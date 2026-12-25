@@ -11,7 +11,7 @@ ThisBuild / intellijPlatform   := IntelliJPlatform.IdeaCommunity
 // here a snapshot with the extended SyntheticMembersInjector, or None for the released plugin from the Marketplace.
 // SCALA_PLUGIN_DIR overrides it; set it to the empty string for the released plugin.
 val scalaPluginDir: Option[File] =
-  sys.env.get("SCALA_PLUGIN_DIR").orElse(Some("/Users/jzaugg-virtus/.ScalaPluginIU/injector-hook-builds/c15da30c5b/Scala"))
+  sys.env.get("SCALA_PLUGIN_DIR").orElse(Some("/Users/jzaugg-virtus/.ScalaPluginIU/injector-hook-builds/ab95585129/Scala"))
     .filter(_.nonEmpty).map(file)
 
 // What the code under test sees: scala-library and data-class as module libraries,
