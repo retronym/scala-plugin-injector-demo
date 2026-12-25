@@ -46,4 +46,22 @@ class InjectorViolationCheckTest extends ScalaFixtureTestCase(DataClassCases.Con
     val found = takeInjectorViolations()
     assertEquals(Seq("AsksItselfAgain.hiddenMembers for `class Asked { def one(a: Int) = a }` led to the same question again"), found)
   }
+
+  /** `???:` without a space is one identifier, which is how a real mistake of this kind went unnoticed. */
+  private final class InjectsMistakes extends SyntheticMembersInjector {
+    override def injectMembers(source: ScTypeDefinition): Seq[String] =
+      if (source.name != "Asked") Nil
+      else Seq("val typo = (???: Int).toString", "val fine = (??? : Int).toString", "val unknown: Missing = ???")
+  }
+
+  def testMistakesInInjectedTextAreReported(): Unit = {
+    register(new InjectsMistakes)
+    assertEquals(Seq.empty, errorsIn("class Asked\nobject Use { val s = new Asked().fine }\n"))
+    assertEquals(
+      """injected into class Asked: `val typo = (???: Int).toString`: `???:` does not resolve
+        |injected into class Asked: `val typo = (???: Int).toString`: has no type
+        |injected into class Asked: `val unknown: Missing = ???`: `Missing` does not resolve
+        |injected into class Asked: `val unknown: Missing = ???`: has no type""".stripMargin,
+      injectedTextProblems().mkString("\n"))
+  }
 }

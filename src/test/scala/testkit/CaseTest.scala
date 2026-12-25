@@ -110,7 +110,9 @@ abstract class CaseTest(file: Path, config: KitConfig) extends ScalaFixtureTestC
         case _ => Nil
       }
     }
-    unexpected ++ missing ++ types ++ members
+    // Last, so that the file is the case again and not the copy made for completion.
+    configure(caseFile.text)
+    unexpected ++ missing ++ types ++ members ++ injectedTextProblems().map("injected text: " + _)
   }
 }
 

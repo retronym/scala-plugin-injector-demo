@@ -229,8 +229,12 @@ object OptimusInjector {
           v.declaredNames.map(Member(_, v, isVal = true, isConstructorParam = false, Nil, Nil, v.typeElement.map(_.getText), isGeneric = false, None))
         case f: ScFunction if !f.isConstructor =>
           val body = Some(f).collect { case d: ScFunctionDefinition => d.body }.flatten
+          // The descriptor is a val, so a type parameter of the method cannot appear in its type; the compiler plugin puts Any.
+          val ownTypeParams = f.typeParameters.map(_.name).toSet
+          def erased(tpe: String): String =
+            ownTypeParams.foldLeft(tpe)((t, p) => t.replaceAll(s"\\b${java.util.regex.Pattern.quote(p)}\\b", "_root_.scala.Any"))
           Seq(Member(f.name, f, isVal = false, isConstructorParam = false,
-            f.paramClauses.clauses.flatMap(_.parameters).map(parameter(_).tpe), f.paramClauses.clauses.map(_.parameters.size), f.returnTypeElement.map(_.getText),
+            f.paramClauses.clauses.flatMap(_.parameters).map(parameter(_).tpe).map(erased), f.paramClauses.clauses.map(_.parameters.size), f.returnTypeElement.map(_.getText),
             f.typeParameters.nonEmpty, body))
         case _ => Nil
       }
