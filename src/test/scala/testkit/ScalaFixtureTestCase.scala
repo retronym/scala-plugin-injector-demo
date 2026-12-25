@@ -12,6 +12,7 @@ import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.testFramework.fixtures.{DefaultLightProjectDescriptor, LightJavaCodeInsightFixtureTestCase}
 import com.intellij.testFramework.{LightProjectDescriptor, PsiTestUtil}
 import org.jetbrains.plugins.scala.lang.psi.api.expr.ScExpression
+import org.jetbrains.plugins.scala.lang.psi.impl.toplevel.typedef.SyntheticMembersInjector
 import org.jetbrains.plugins.scala.lang.psi.types.{Context, TypePresentationContext}
 import org.jetbrains.plugins.scala.project.{ScalaLibraryProperties, ScalaLibraryType}
 
@@ -61,11 +62,32 @@ abstract class ScalaFixtureTestCase(protected val config: KitConfig) extends Lig
 
   protected val Caret = "<caret>"
 
+  /** Each time an injector asked for a type while the Scala plugin was collecting members from it. */
+  private val typeRequests = scala.collection.mutable.LinkedHashSet.empty[String]
+
+  /** For a test that provokes such a request on purpose. */
+  protected def takeTypeRequests(): Seq[String] = { val taken = typeRequests.toSeq; typeRequests.clear(); taken }
+
   override protected def setUp(): Unit = {
     super.setUp()
+    SyntheticMembersInjector.onTypeRequestedWhileCollecting = (injector, element) => typeRequests.synchronized {
+      typeRequests += s"${injector.getClass.getSimpleName} asked for the type of `${element.getText.linesIterator.nextOption().getOrElse("")}`"
+    }
     config.supportSources.foreach { source =>
       myFixture.addFileToProject(s"support/${source.getFileName}", new String(Files.readAllBytes(source), UTF_8))
     }
+  }
+
+  /**
+   * An injector that asks for a type while members are being collected can get an answer that depends on the
+   * members still missing, so every test of the kit fails if one does.
+   */
+  override protected def tearDown(): Unit = {
+    SyntheticMembersInjector.onTypeRequestedWhileCollecting = null
+    val requests = takeTypeRequests()
+    super.tearDown()
+    if (requests.nonEmpty)
+      org.junit.Assert.fail(requests.mkString("an injector asked for a type while collecting members:\n", "\n", ""))
   }
 
   protected def configure(text: String): Unit =
