@@ -4,7 +4,9 @@ A third-party IntelliJ plugin that teaches the Scala plugin about two things it 
 
 It exists to show what that extension point can and cannot express, and how short a test for such a plugin can be. `@data` is a useful first subject because it does something the extension point was not designed for: it turns plain constructor parameters into public members. The limitations found are listed below, each with a repro and the IDE's actual answer, and each is pinned by a test. The Optimus section has a table of what the hook can express, item by item.
 
-Built against IntelliJ IDEA 2025.3 (build 253.33514.17) and the released Scala plugin 2025.3.41, with sbt-idea-plugin 5.1.0-RC5.
+Built against IntelliJ IDEA 2025.3 (build 253.33514.17) with sbt-idea-plugin 5.1.0-RC5.
+
+**This branch, `extended-hook`, does not build against a released Scala plugin.** It uses methods of `SyntheticMembersInjector` that exist only in PR 22 of retronym/intellij-scala, so it needs a locally built snapshot of the Scala plugin from that PR. [With the extended hook](#with-the-extended-hook) says how to point the build at one and what the new methods change, and ends with a [table of what still disagrees with scalac](#what-is-left-and-what-would-remove-it). Branch `main` is the same demo against the released Scala plugin 2025.3.41, and everything before that section describes the released hook.
 
 ## Writing a test
 
@@ -373,7 +375,26 @@ What stands out against `@data`: most of what this plugin does before typer is a
 
 ## With the extended hook
 
-This branch (`extended-hook`) builds against a snapshot of the Scala plugin whose `SyntheticMembersInjector` has more methods (retronym/intellij-scala PR 22, commit `497d364ea5`), instead of the released plugin. `scalaPluginDir` in [build.sbt](build.sbt) names the packaged plugin directory; the environment variable `SCALA_PLUGIN_DIR` overrides it. The sections above describe the released hook and are kept as written; this section says what changed. All suites pass against the snapshot.
+The extension point as released cannot change anything that was written, which is where every limitation above comes from. PR 22 of retronym/intellij-scala adds methods to `SyntheticMembersInjector` for that, and this branch uses them in both injectors. The sections above describe the released hook and are kept as written; this section says what changed.
+
+### What the branch needs
+
+A packaged Scala plugin built from the branch of PR 22: the plugin directory that the Scala plugin's own build produces, the one that contains `lib/scalaCommunity.jar`. The hook is not in any released plugin, so there is nothing to download. The demo was last run against commit `4406ba586d` of that branch; an older snapshot lacks methods this branch calls and does not compile.
+
+The build finds the snapshot in one of two ways:
+
+- `scalaPluginDir` in [build.sbt](build.sbt) holds the path of the plugin directory. The committed value is the path on the machine the demo was developed on and has to be changed.
+- The environment variable `SCALA_PLUGIN_DIR` overrides it.
+
+```bash
+SCALA_PLUGIN_DIR=/path/to/Scala sbt test
+```
+
+The jars of the snapshot are compiled against, and the test IDE loads the plugin from the same directory. Setting `SCALA_PLUGIN_DIR` to the empty string selects the released plugin from the Marketplace, against which this branch does not compile; use `main` for that. Everything else is as on `main`: JDK 21, and for the scalac side of the Optimus cases a checkout of optimus-cirrus.
+
+All suites pass against the snapshot.
+
+### What the new methods are used for
 
 | New method | `@data` | Optimus |
 |---|---|---|
@@ -391,7 +412,7 @@ This branch (`extended-hook`) builds against a snapshot of the Scala plugin whos
 | | Limitation | Released hook | Extended hook | Pinned by |
 |---|---|---|---|---|
 | 1 | Parameter and injected member both in scope in the class body | three strategies, each wrong inside or outside the class | fixed by `promotedParameters` | `FieldStrategyTest`; cases `insideBody`, `implementsInherited`, `nestedClass`, `twoParameterLists` |
-| 2 | No link from an injected member to the source | navigation ends at the class; usages of the parameter miss everything outside | field references resolve to the parameter; Go to Declaration on a setter leads to the parameter, on `Foo.apply(...)` and `Foo(...)` to the constructor; usages of the parameter include `foo.n`, `foo.withN` and the named arguments of `apply`, of the constructor and of the setter; Rename follows all of them. Left: the setter keeps its name on Rename, and `getNavigationElement`, both below | `DataClassCodeInsightTest` |
+| 2 | No link from an injected member to the source | navigation ends at the class; usages of the parameter miss everything outside | field references resolve to the parameter; Go to Declaration on a setter leads to the parameter, on `Foo.apply(...)` and `Foo(...)` to the constructor; usages of the parameter include `foo.n`, `foo.withN` and the named arguments of `apply`, of the constructor and of the setter; Rename follows all of them. The navigation element of an injected member is its source element. Left: the setter keeps its name on Rename, see below | `DataClassCodeInsightTest` |
 | 3 | The class is not final | no error on `class Sub extends Foo(1, "")` | fixed: `Illegal inheritance from final class 'Foo'` | case `isFinal`, `testClassIsFinal` |
 | 4 | `@data` matched by simple name | choice of the injector | unchanged | case `unrelatedAnnotation` |
 | 5 | Constructor keeps its default arguments | no error on `new Foo(s = "")` | fixed. `@since` keeps shorter argument lists valid; those are injected constructors | cases `applyHasNoDefaults`, `since` |
@@ -423,7 +444,6 @@ Rows not listed are unchanged from the table above (1 to 4, 15, 20 to 22 and 25)
 
 | Where | Disagreement | What would remove it |
 |---|---|---|
-| `testKnownLimitation_navigationElementOfASetterIsTheInjectedMethod` | `resolve().getNavigationElement` of an injected member is the member, not its `sourceElement` | a hook change: injected members answer `getNavigationElement` with `sourceElement` |
 | `testRenameOfAParameter` (passing; setter keeps `withN`) | scalac then wants `withCount` | a hook change that lets an injector say a member's name is derived from the source element's, or a rename participant in the demo plugin |
 | case `unrelatedAnnotation`, `scalac-only-error` | `@data` from another package is taken for the data-class annotation | nothing in the hook: the injector could compare the file's imports, or resolve the annotation, which risks re-entry |
 | case `finalKey`, `ide-only-error` | the IDE reports the override of a final `@key` member, scalac does so only in refchecks | a scalac run past typer, which needs stubs for what the plugin's later phases look up |
@@ -432,10 +452,6 @@ Rows not listed are unchanged from the table above (1 to 4, 15, 20 to 22 and 25)
 #### Rename of a constructor parameter
 
 Renaming `n` to `count` in `@data class Foo(n: Int, s: String)` renames the parameter, its uses as a field, and the named arguments of `Foo(n = ...)`, `new Foo(n = ...)` and `foo.withN(n = ...)`. `foo.withN` keeps its name; scalac then wants `withCount`, and nothing tells the IDE that the setter's name is derived from the parameter's. Pinned by `testRenameOfAParameter`.
-
-#### `getNavigationElement` of an injected member is the member
-
-Go to Declaration and the reference search follow `sourceElement`. `reference.resolve().getNavigationElement` still returns the injected element, which is not in a file, so anything that navigates from the resolved element instead of through Go to Declaration ends nowhere. Pinned by `testKnownLimitation_navigationElementOfASetterIsTheInjectedMethod`. Which actions of the IDE go that way was not examined.
 
 #### Final key members
 
