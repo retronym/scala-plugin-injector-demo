@@ -381,6 +381,14 @@ The extension point as released cannot change anything that was written, which i
 
 A packaged Scala plugin built from the branch of PR 22: the plugin directory that the Scala plugin's own build produces, the one that contains `lib/scalaCommunity.jar`. The hook is not in any released plugin, so there is nothing to download. The demo was last run against commit `4406ba586d` of that branch; an older snapshot lacks methods this branch calls and does not compile.
 
+To build one, in a checkout of retronym/intellij-scala at the head of PR 22 (branch `injector-hook-model`), with sbt on JDK 21 and the environment variable `JDK_17` naming a JDK 17:
+
+```bash
+sbt -batch packageArtifact
+```
+
+The packaged plugin is then `target/plugin/Scala` in that checkout. Remove `target/plugin` first when main sources changed since the last packaging. Use the directory where it is, or copy it elsewhere.
+
 The build finds the snapshot in one of two ways:
 
 - `scalaPluginDir` in [build.sbt](build.sbt) holds the path of the plugin directory. The committed value is the path on the machine the demo was developed on and has to be changed.
