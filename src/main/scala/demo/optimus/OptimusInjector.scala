@@ -69,6 +69,8 @@ object OptimusInjector {
   private val GraphPkg    = "_root_.optimus.graph"
   private val Support     = "_root_.optimus.graph.PluginSupport"
   private val Instant     = "_root_.java.time.Instant"
+  /** Type parameter standing for a result type that the IDE is left to infer. */
+  private val Inferred    = "Inferred$Result"
 
   /** As the compiler plugin does before namer: the bare name, or the name qualified with `optimus.platform`. */
   private def annotation(owner: ScAnnotationsHolder, name: String): Option[ScAnnotation] =
@@ -110,6 +112,7 @@ object OptimusInjector {
     isVal: Boolean,
     isConstructorParam: Boolean,
     paramTypes: Seq[String],
+    clauseSizes: Seq[Int],
     resultType: Option[String],
     isGeneric: Boolean,
     body: Option[ScExpression],
@@ -146,15 +149,15 @@ object OptimusInjector {
 
     private val members: Seq[Member] = {
       val fromConstructor = constructorParams.filter(p => p.isVal && !isPrivateThis(p)).map { p =>
-        Member(p.name, p, isVal = true, isConstructorParam = true, Nil, p.typeElement.map(_.getText), isGeneric = false, None)
+        Member(p.name, p, isVal = true, isConstructorParam = true, Nil, Nil, p.typeElement.map(_.getText), isGeneric = false, None)
       }
       val fromBody = source.extendsBlock.members.flatMap {
         case v: ScValue if !isPrivateThis(v) =>
-          v.declaredNames.map(Member(_, v, isVal = true, isConstructorParam = false, Nil, v.typeElement.map(_.getText), isGeneric = false, None))
+          v.declaredNames.map(Member(_, v, isVal = true, isConstructorParam = false, Nil, Nil, v.typeElement.map(_.getText), isGeneric = false, None))
         case f: ScFunction if !f.isConstructor =>
           val body = Some(f).collect { case d: ScFunctionDefinition => d.body }.flatten
           Seq(Member(f.name, f, isVal = false, isConstructorParam = false,
-            f.paramClauses.clauses.flatMap(_.parameters).map(parameter(_).tpe), f.returnTypeElement.map(_.getText),
+            f.paramClauses.clauses.flatMap(_.parameters).map(parameter(_).tpe), f.paramClauses.clauses.map(_.parameters.size), f.returnTypeElement.map(_.getText),
             f.typeParameters.nonEmpty, body))
         case _ => Nil
       }
@@ -241,7 +244,7 @@ object OptimusInjector {
 
     private def isNode(m: Member): Boolean = !isEvent && has(m.holder, "node")
 
-    private def descriptorType(m: Member): Option[String] = m.resultType.flatMap { result =>
+    private def descriptorType(m: Member, result: String): Option[String] = {
       val node    = annotation(m.holder, "node")
       val indexed = annotation(m.holder, "indexed")
       val event   = if (isEvent) "Event" else ""
@@ -258,13 +261,23 @@ object OptimusInjector {
     }
 
     /**
-     * One descriptor per `@node` member and per stored val, named after the member. Members whose type is not
-     * written in the source are left out: giving them a descriptor means asking for an inferred type while the
-     * members of the companion are being computed.
+     * One descriptor per `@node` member and per stored val, named after the member.
+     *
+     * The descriptor's type contains the member's result type. Where that is not written in the source, the
+     * injected val has no declared type either, and its body says how the type follows from the member. The IDE
+     * types such a body when the val is first used, which is after the members of the companion are known.
      */
     def propertyInfos(suffix: String): Seq[String] =
       members.filter(m => isNode(m) || isStoredProperty(m)).flatMap { m =>
-        descriptorType(m).map(tpe => s"val ${m.name}$suffix: $tpe = $Rhs")
+        m.resultType match {
+          case Some(written) => descriptorType(m, written).map(tpe => s"val ${m.name}$suffix: $tpe = $Rhs")
+          case None =>
+            val arguments = m.clauseSizes.map(Seq.fill(_)(Rhs).mkString("(", ", ", ")")).mkString
+            descriptorType(m, Inferred).map { tpe =>
+              s"val ${m.name}$suffix = { def info[$Inferred](member: $entityType => $Inferred): $tpe = $Rhs; " +
+                s"info((entity: $entityType) => entity.${m.name}$arguments) }"
+            }
+        }
       }
 
     // -- keys -------------------------------------------------------------------------------------

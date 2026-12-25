@@ -146,7 +146,7 @@ intellijPlugins ++= Seq(
 
 Things that are not obvious from the signature of the hook:
 
-- The injector works from source text and PSI structure. It runs while the members of the class are being computed, so it should not resolve references or ask for types of the class it is injecting into. Types are copied as the text the user wrote.
+- **Never ask for a type while collecting members.** The injector runs while the members of a class are being computed. Calling `.type()` or `returnType` on a member there (or resolving a reference, which can need the same) may lead back to the members of the class or its companion that are still being computed; the IDE cuts that cycle and the type comes back wrong. In a test in the Scala plugin's repository (`SyntheticMembersInjectorLazinessTest`, not run here), an injector that did this for `@entity class Foo { val x = 1; def y = Foo.x; def z = Foo.y }` produced `Foo.z: PropertyInfo[Foo, Any]`. Work from source text and PSI structure and copy types as the text the user wrote. Where a signature depends on a type that is not written, inject a definition without a type annotation whose body derives it; the Optimus section shows the pattern.
 - The injected text is resolved as if it were written in the class, so the class's type parameters are in scope and names should otherwise be written from `_root_`.
 - The companion is a separate call. `injectFunctions` is called with the object (real or synthetic) and finds the annotated class through `fakeCompanionClassOrCompanionClass`.
 - A parent added with `injectSupers` brings its abstract members. `Product` needs `canEqual`, `productArity` and `productElement` injected as well, otherwise every `@data` class is reported with "Class 'Foo' must either be declared abstract or implement abstract member 'canEqual(that: Any): Boolean' in 'scala.Equals'".
@@ -324,7 +324,7 @@ The Optimus artifacts are not on Maven Central (no `com.ms*` Optimus artifacts, 
 | 3 | Creates a companion when none is written | expressible | `needsCompanionObject` | `entity`, `userCompanion` |
 | 4 | Gives the companion the parent `EntityCompanionBase[T]`, `KeyedEntityCompanionBase[T]`, `EventCompanionBase[T]`, `EmbeddableCompanionBase`, `EmbeddableTraitCompanionBase` | expressible | `injectSupers` on the companion, written or synthetic. The demo uses the trait `KeyedEntityCompanionBase` where the plugin uses the class `KeyedEntityCompanionCls` for a synthesized companion. | `storedEntity`, `userCompanion`, `event`, `embeddable` |
 | 5 | `apply` and `uniqueInstance` on the companion for each constructor, primary and auxiliary, with type parameters, all parameter lists and defaults | expressible | `injectFunctions`. Default values are written as `???`: only their presence matters. Not done: copying the constructor's access modifier. | `entity`, `genericEntity`, `auxiliaryConstructor` |
-| 6 | A property descriptor on the companion for each `@node` member and each stored val (`PropertyInfoN`, `TwkPropertyInfoN`, `ReallyNontweakablePropertyInfo`, the index variants) | expressible when the member's type is written | `injectMembers` on the companion. The descriptor's type contains the member's result type. An injector returns source text, so for `@node def twice = x * 2` it would have to ask the IDE for the inferred type while the companion's members are being computed; the demo leaves such members out. | `propertyInfos`, `storedEntity`, `inferredResultType` |
+| 6 | A property descriptor on the companion for each `@node` member and each stored val (`PropertyInfoN`, `TwkPropertyInfoN`, `ReallyNontweakablePropertyInfo`, the index variants) | expressible | `injectMembers` on the companion. The descriptor's type contains the member's result type. Where that is written, the injected val declares its type. Where it is inferred (`@node def twice = x * 2`), the injected val has no declared type and a body that derives it from the member; see below. | `propertyInfos`, `storedEntity`, `inferredResultType` |
 | 7 | For an `@entity object`, descriptors on the object itself, named `<member>_info` | expressible | `injectMembers` | `entityTraitAndObject` |
 | 8 | For a nested entity, descriptors on the outermost companion named `I1_I2_<member>`, with forwarders on the nested companion | expressible; half done | The nested companion gets the descriptor directly, so `Outer.Inner.twice` works. The `Outer.Inner_twice` name is not implemented. | `nestedEntity` |
 | 9 | `@key`: `makeKey`, `get`, `getOption`, `get$queued`, `getOption$queued` on the companion, one parameter per key component | expressible | `injectFunctions`. The plugin types each parameter as `this.<component>.PropType`; the injector writes the component's declared type. For `@key def k = (a, b)` it reads the component names from the body, as the plugin does. | `storedEntity`, `compoundKey`, `eventKey` |
@@ -348,12 +348,27 @@ The Optimus artifacts are not on Maven Central (no `com.ms*` Optimus artifacts, 
 The IDE's messages for the one-sided lines:
 
 - Row 2, with the second parent left out: `Class 'Foo' must either be declared abstract or implement abstract member 'dal$entityRef: EntityReference' in 'optimus.platform.storable.Entity'`. Objects and companions are not reported for the abstract `info`.
-- Row 6, `Calc.twice` where `@node def twice = x * 2`: `Cannot resolve symbol twice`.
 - Row 8, `Outer.Inner_twice`: `Cannot resolve symbol Inner_twice`.
 - Row 17, passing a `NodeFunction1[Int, String]` to `def run(f: Int => String @node)`: `Type mismatch, expected: Int => String, actual: NodeFunction1[Int, String]`.
 - Row 19: scalac reports `Optimus: (21206) @node with generic type can't be tweakable`; the IDE reports nothing.
 
-What stands out against `@data`: most of what this plugin does before typer is additive on companions, which is what the hook is good at. The gaps are the three places where the plugin changes something that was written (a constructor, a val, a type), and the one place where an injected signature needs an inferred type.
+### A signature that depends on an inferred type
+
+Row 6 needs the result type of a member that may not have one written. The injector must not ask the IDE for it (see "Writing an injector plugin"). It does not have to: the IDE types an injected definition without a type annotation from its body, when the definition is first used, not when it is injected. So the injector writes a body from which the type follows:
+
+```scala
+// for: @entity class Calc(val x: Int) { @node def twice = x * 2 }
+val twice = {
+  def info[R](member: Calc => R): _root_.optimus.graph.PropertyInfo0[Calc, R] = ???
+  info((entity: Calc) => entity.twice)
+}
+```
+
+Case `inferredResultType` checks this against scalac for defs with one and two parameter lists, vals, a stored val, an entity object, and members whose bodies go back through the companion (`@node def viaCompanion = Calc.twice`, and one more level). Members with a written type keep the declared form, which costs nothing to type and does not change when a body is edited.
+
+One variant did not work with Scala plugin 2025.3.41: with the argument written as `info((??? : Calc).twice)` the IDE inferred `Nothing` for the type parameter (`PropertyInfo0[Calc, Nothing]`) for members of a class, though the same shape with an object as receiver was typed correctly. The lambda form above is typed correctly in every case tried.
+
+What stands out against `@data`: most of what this plugin does before typer is additive on companions, which is what the hook is good at, including signatures that depend on inferred types. The gaps are the three places where the plugin changes something that was written (a constructor, a val, a type).
 
 ## What was not verified
 
