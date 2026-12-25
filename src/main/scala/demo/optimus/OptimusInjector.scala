@@ -109,14 +109,23 @@ final class OptimusInjector extends SyntheticMembersInjector {
     case _ => None
   }
 
-  override def injectMembers(source: ScTypeDefinition): Seq[String] = source match {
-    case Storable(s) => s.validTime ++ (if (s.isObject) s.propertyInfos(suffix = "_info") else Nil)
-    case obj: ScObject =>
-      companionClass(obj) match {
-        case Some(Storable(s)) => s.propertyInfos(suffix = "") ++ s.keyInfos
-        case _                 => Nil
-      }
-    case _ => Nil
+  override def injectMembers(source: ScTypeDefinition): Seq[String] = {
+    val own = source match {
+      case Storable(s) => s.validTime ++ (if (s.isObject) s.propertyInfos(suffix = "_info") else Nil)
+      case obj: ScObject =>
+        companionClass(obj) match {
+          case Some(Storable(s)) => s.propertyInfos(suffix = "") ++ s.keyInfos ++ s.reifiedLambdas
+          case _                 => Nil
+        }
+      case _ => Nil
+    }
+    own ++ nestedPropertyInfos(source)
+  }
+
+  /** `trait f$node` for each `@node(exposeArgTypes = true) def f`. */
+  override def injectInners(source: ScTypeDefinition): Seq[String] = source match {
+    case Storable(s) => s.nodeTraits
+    case _           => Nil
   }
 }
 
@@ -146,6 +155,35 @@ object OptimusInjector {
     }.getOrElse(default)
 
   private def isEmbeddable(source: ScTypeDefinition): Boolean = has(source, "embeddable")
+
+  /** The entities nested in `outer` through objects, each with the path of names that leads to it. */
+  private def nestedEntities(outer: ScTypeDefinition, path: Seq[String]): Seq[(ScTypeDefinition, Seq[String])] =
+    outer.extendsBlock.members.flatMap {
+      case inner: ScTypeDefinition =>
+        val self   = if (has(inner, "entity")) Seq((inner, path)) else Nil
+        val deeper = inner match {
+          case obj: ScObject => nestedEntities(obj, path :+ obj.name)
+          case _             => Nil
+        }
+        self ++ deeper
+      case _ => Nil
+    }
+
+  /**
+   * The compiler plugin keeps the descriptors of a nested entity `Top.I1.I2` on `Top`, named `I1_I2_<member>`,
+   * and forwards to them from the companion of `I2`. Here both are plain vals. Only entities nested in objects:
+   * for one nested in a class the type of the descriptor would depend on an instance.
+   */
+  private def nestedPropertyInfos(top: ScTypeDefinition): Seq[String] = top match {
+    case obj: ScObject if obj.isTopLevel =>
+      nestedEntities(obj, Nil).flatMap { case (entity, path) =>
+        // Qualified from the top: inside a block in the body of an injected val, a bare reference to a class
+        // nested in the same object does not resolve.
+        val storable = new Storable(entity, isEvent = false, qualifier = (obj.name +: path).map(_ + ".").mkString)
+        storable.propertyInfos(suffix = if (storable.isObject) "_info" else "", prefix = (path :+ entity.name).mkString("", "_", "_"))
+      }
+    case _ => Nil
+  }
 
   private def companionClass(obj: ScObject): Option[ScTypeDefinition] =
     obj.fakeCompanionClassOrCompanionClass match {
@@ -199,7 +237,7 @@ object OptimusInjector {
   }
 
   /** An `@entity` class, trait or object, or an `@event` class. */
-  private final class Storable(val source: ScTypeDefinition, val isEvent: Boolean) {
+  private final class Storable(val source: ScTypeDefinition, val isEvent: Boolean, qualifier: String = "") {
     val isObject: Boolean   = source.isInstanceOf[ScObject]
     private val isTrait     = source.isInstanceOf[ScTrait]
     private val isAbstract  = isTrait || source.hasModifierPropertyScala("abstract")
@@ -208,11 +246,11 @@ object OptimusInjector {
 
     private val typeParams  = source.typeParameters
     /** What a member signature calls the type: `Foo`, or `Foo[A, B]` inside a method that declares `A` and `B`. */
-    private val selfType    = source.name + (if (typeParams.isEmpty) "" else typeParams.map(_.name).mkString("[", ", ", "]"))
+    private val selfType    = qualifier + source.name + (if (typeParams.isEmpty) "" else typeParams.map(_.name).mkString("[", ", ", "]"))
     /** The type argument of descriptors: `Foo`, `Foo[_, _]`, or `Foo.type` for an object. */
     private val entityType  =
-      if (isObject) s"${source.name}.type"
-      else source.name + (if (typeParams.isEmpty) "" else typeParams.map(_ => "_").mkString("[", ", ", "]"))
+      if (isObject) s"$qualifier${source.name}.type"
+      else qualifier + source.name + (if (typeParams.isEmpty) "" else typeParams.map(_ => "_").mkString("[", ", ", "]"))
     private val methodTypeParams =
       if (typeParams.isEmpty) ""
       else typeParams.map(_.getText.dropWhile(c => c == '+' || c == '-')).mkString("[", ", ", "]")
@@ -220,21 +258,26 @@ object OptimusInjector {
     private val constructorParams: Seq[ScClassParameter] =
       clazz.flatMap(_.constructor).toSeq.flatMap(_.parameterList.clauses).flatMap(_.unsafeClassParameters)
 
+    /**
+     * A descriptor is a val on the companion, so a type parameter of the class or of the method cannot appear in
+     * its type; the compiler plugin puts Any.
+     */
+    private def erased(tpe: String, methodTypeParams: Set[String] = Set.empty): String =
+      (typeParams.map(_.name).toSet ++ methodTypeParams)
+        .foldLeft(tpe)((t, p) => t.replaceAll(s"\\b${java.util.regex.Pattern.quote(p)}\\b", "_root_.scala.Any"))
+
     private val members: Seq[Member] = {
       val fromConstructor = constructorParams.filter(p => p.isVal && !isPrivateThis(p)).map { p =>
-        Member(p.name, p, isVal = true, isConstructorParam = true, Nil, Nil, p.typeElement.map(_.getText), isGeneric = false, None)
+        Member(p.name, p, isVal = true, isConstructorParam = true, Nil, Nil, p.typeElement.map(t => erased(t.getText)), isGeneric = false, None)
       }
       val fromBody = source.extendsBlock.members.flatMap {
         case v: ScValue if !isPrivateThis(v) =>
-          v.declaredNames.map(Member(_, v, isVal = true, isConstructorParam = false, Nil, Nil, v.typeElement.map(_.getText), isGeneric = false, None))
+          v.declaredNames.map(Member(_, v, isVal = true, isConstructorParam = false, Nil, Nil, v.typeElement.map(t => erased(t.getText)), isGeneric = false, None))
         case f: ScFunction if !f.isConstructor =>
           val body = Some(f).collect { case d: ScFunctionDefinition => d.body }.flatten
-          // The descriptor is a val, so a type parameter of the method cannot appear in its type; the compiler plugin puts Any.
-          val ownTypeParams = f.typeParameters.map(_.name).toSet
-          def erased(tpe: String): String =
-            ownTypeParams.foldLeft(tpe)((t, p) => t.replaceAll(s"\\b${java.util.regex.Pattern.quote(p)}\\b", "_root_.scala.Any"))
+          val own = f.typeParameters.map(_.name).toSet
           Seq(Member(f.name, f, isVal = false, isConstructorParam = false,
-            f.paramClauses.clauses.flatMap(_.parameters).map(parameter(_).tpe).map(erased), f.paramClauses.clauses.map(_.parameters.size), f.returnTypeElement.map(_.getText),
+            f.paramClauses.clauses.flatMap(_.parameters).map(p => erased(parameter(p).tpe, own)), f.paramClauses.clauses.map(_.parameters.size), f.returnTypeElement.map(r => erased(r.getText, own)),
             f.typeParameters.nonEmpty, body))
         case _ => Nil
       }
@@ -345,14 +388,14 @@ object OptimusInjector {
      * injected val has no declared type either, and its body says how the type follows from the member. The IDE
      * types such a body when the val is first used, which is after the members of the companion are known.
      */
-    def propertyInfos(suffix: String): Seq[String] =
+    def propertyInfos(suffix: String, prefix: String = ""): Seq[String] =
       members.filter(m => isNode(m) || isStoredProperty(m)).flatMap { m =>
         m.resultType match {
-          case Some(written) => descriptorType(m, written).map(tpe => s"val ${m.name}$suffix: $tpe = $Rhs")
+          case Some(written) => descriptorType(m, written).map(tpe => s"val $prefix${m.name}$suffix: $tpe = $Rhs")
           case None =>
             val arguments = m.clauseSizes.map(Seq.fill(_)(Rhs).mkString("(", ", ", ")")).mkString
             descriptorType(m, Inferred).map { tpe =>
-              s"val ${m.name}$suffix = { def info[$Inferred](member: $entityType => $Inferred): $tpe = $Rhs; " +
+              s"val $prefix${m.name}$suffix = { def info[$Inferred](member: $entityType => $Inferred): $tpe = $Rhs; " +
                 s"info((entity: $entityType) => entity.${m.name}$arguments) }"
             }
         }
@@ -419,20 +462,45 @@ object OptimusInjector {
     /** The written element that the injected member of this name stands for. */
     def sourceOf(injected: String): Option[PsiElement] = injected match {
       case "apply" | "uniqueInstance" => clazz.flatMap(_.constructor)
-      case "makeKey" | "get" | "getOption" | "get$queued" | "getOption$queued" | "$keyInfo" => keys.headOption.map(_.holder)
+      case "makeKey" | "get" | "getOption" | "get$queued" | "getOption$queued" | "$keyInfo" |
+           "getTyped" | "getOptionTyped" | "getTyped$queued" | "getOptionTyped$queued" => keys.headOption.map(_.holder)
       case other =>
-        val name = other.stripSuffix("$keyInfo").stripSuffix("_info")
+        val name = other.stripSuffix("$keyInfo").stripSuffix("_info").stripSuffix("$reified")
         members.find(_.name == name).map(_.holder)
     }
 
     def keyMethods: Seq[String] = keys.headOption.flatMap(key).toSeq.flatMap { k =>
-      Seq(
-        s"def makeKey${k.params}: $StorablePkg.Key[$entityType] = $Rhs",
-        s"def get${k.params}: $entityType = $Rhs",
-        s"def get$$queued${k.params}: $GraphPkg.NodeFuture[$entityType] = $Rhs",
-        s"def getOption${k.params}: _root_.scala.Option[$entityType] = $Rhs",
-        s"def getOption$$queued${k.params}: $GraphPkg.NodeFuture[_root_.scala.Option[$entityType]] = $Rhs",
+      def accessors(name: String, typeParams: String, result: String) = Seq(
+        s"def get$name$typeParams${k.params}: $result = $Rhs",
+        s"def get$name$$queued$typeParams${k.params}: $GraphPkg.NodeFuture[$result] = $Rhs",
+        s"def getOption$name$typeParams${k.params}: _root_.scala.Option[$result] = $Rhs",
+        s"def getOption$name$$queued$typeParams${k.params}: $GraphPkg.NodeFuture[_root_.scala.Option[$result]] = $Rhs",
       )
+      Seq(s"def makeKey${k.params}: $StorablePkg.Key[$entityType] = $Rhs") ++
+        accessors("", "", entityType) ++
+        // A generic entity also has accessors that take the type arguments.
+        (if (typeParams.isEmpty) Nil else accessors("Typed", methodTypeParams, selfType))
+    }
+
+    // -- other members ----------------------------------------------------------------------------
+
+    /** `foo$reified` on the companion for each `@reified def foo`. */
+    def reifiedLambdas: Seq[String] =
+      members.filter(m => !m.isVal && has(m.holder, "reified"))
+        .map(m => s"val ${m.name}$$reified: $PlatformPkg.relational.tree.LambdaElement = $Rhs")
+
+    /** For `@node(exposeArgTypes = true) def f[T](p: P): R`, a trait with the entity and each argument. */
+    def nodeTraits: Seq[String] = members.flatMap { m =>
+      m.holder match {
+        case f: ScFunctionDefinition
+            if flag(annotation(f, "node"), "exposeArgTypes") || flag(annotation(f, "async"), "exposeArgTypes") =>
+          val typeParams = f.typeParametersClause.fold("")(_.getText)
+          val parent     = f.returnTypeElement.fold("")(r => s" extends $GraphPkg.CompletableNode[${r.getText}]")
+          val arguments  = f.paramClauses.clauses.flatMap(_.parameters).map(p => s"def ${p.name}: ${parameter(p).tpe}")
+          val entity     = if (isObject) s"${source.name}.type" else selfType
+          Some(s"trait ${f.name}$$node$typeParams$parent { ${(s"def entity: $entity" +: arguments).mkString("; ")} }")
+        case _ => None
+      }
     }
   }
 

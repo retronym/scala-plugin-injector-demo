@@ -108,6 +108,7 @@ package optimus {
 
   package object platform {
     def storeContext: java.time.Instant = ???
+    type reified = optimus.platform.annotations.internal._reified
     def given[T](tweaks: Tweak*)(f: => T): T = f
     def nodeFutureOf[T](v: T): NodeFuture[T] = ???
     implicit def value2TweakTarget[A](value: A): TweakTargetKey[A, Entity => A] = ???
@@ -115,6 +116,7 @@ package optimus {
 }
 
 package optimus.graph {
+  trait CompletableNode[+T]
   import optimus.entity.IndexInfo
   import optimus.platform.{BusinessEvent, PropertyTweak, Tweak}
   import optimus.platform.storable.{Entity, Key, Storable}
@@ -250,6 +252,7 @@ package optimus.graph {
 
   // The key and index descriptors that the generated companion members are typed with.
   object PluginSupport {
+    def genReifiedLambda[T](f: T): optimus.platform.relational.tree.LambdaElement = ???
     abstract class InferredMetaKeyBase[E <: Storable, K] extends IndexInfo[E, K] {
       class UniqueKeyImpl(protected val p: K) extends Key[E]
       class NonUniqueKeyImpl(protected val p: K) extends Key[E]
@@ -286,4 +289,8 @@ package optimus.graph {
     def getEventByKeyAtNow[E <: BusinessEvent](key: Key[E]): E = ???
     def getEventByKeyAtNowOption[E <: BusinessEvent](key: Key[E]): Option[E] = ???
   }
+}
+
+package optimus.platform.relational.tree {
+  class LambdaElement
 }
