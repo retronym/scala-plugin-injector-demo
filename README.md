@@ -79,6 +79,7 @@ The Scala plugin tests its own injectors with `ScalaLightCodeInsightFixtureTestC
 - **IDE side.** `ScalaFixtureTestCase` sits on the platform's `LightJavaCodeInsightFixtureTestCase`. sbt resolves the libraries and passes the jar paths as system properties. The project descriptor attaches scala-library to the light module as a library of kind "Scala SDK" (`ScalaLibraryType`, `ScalaLibraryProperties`, both in the released plugin), which is what makes the Scala plugin treat the module as Scala 2.13. The JDK is the one running the tests.
 - **scalac side.** `ScalacDriver` runs the compiler in the test JVM, in a class loader of its own, up to `refchecks`, and returns the errors with their lines. A type marker is rewritten to `testkit.Expect.tpe[T](expr)`, which compiles only if the type of `expr` is `T`. A members marker is rewritten to an import of the listed names from `expr`; each name marked absent is checked by a separate compilation that must fail on that line.
 - **JUnit.** `CaseTest.suite` builds one test per file, so a failure is reported under the file's name.
+- **Checks on the injector itself** (branch `extended-hook` only, see "With the extended hook"). Every test fails if an injector asked for a type while members were collected or gave an answer that led to the same question again, and every case fails if the text an injector produced has an unresolved reference or a member without a usable type.
 
 scalac reports the errors of one phase at a time: when a file has type errors, errors that only `refchecks` would find do not appear. A case that is about such an error should not contain others.
 
@@ -372,7 +373,7 @@ What stands out against `@data`: most of what this plugin does before typer is a
 
 ## With the extended hook
 
-This branch (`extended-hook`) builds against a snapshot of the Scala plugin whose `SyntheticMembersInjector` has more methods (retronym/intellij-scala PR 22, commit `ab95585129`), instead of the released plugin. `scalaPluginDir` in [build.sbt](build.sbt) names the packaged plugin directory; the environment variable `SCALA_PLUGIN_DIR` overrides it. The sections above describe the released hook and are kept as written; this section says what changed. All suites pass against the snapshot.
+This branch (`extended-hook`) builds against a snapshot of the Scala plugin whose `SyntheticMembersInjector` has more methods (retronym/intellij-scala PR 22, commit `dec9296825`), instead of the released plugin. `scalaPluginDir` in [build.sbt](build.sbt) names the packaged plugin directory; the environment variable `SCALA_PLUGIN_DIR` overrides it. The sections above describe the released hook and are kept as written; this section says what changed. All suites pass against the snapshot.
 
 | New method | `@data` | Optimus |
 |---|---|---|
@@ -383,13 +384,14 @@ This branch (`extended-hook`) builds against a snapshot of the Scala plugin whos
 | `rewriteType(typeElement)` | | `A => B @node` is `NodeFunctionN` |
 | `hiddenMembers(source)` | | `@async @givenAnyRuntimeEnv val x` is replaced by injected `def x` and `def x$queued` |
 | `onTypeRequestedWhileCollecting` | the kit fails any test in which an injector asks for a type while members are collected | the same |
+| `onReentered` | the kit fails any test in which an injector's answer leads to the same question again | the same |
 
 ### Limitations of the hook, released and extended
 
 | | Limitation | Released hook | Extended hook | Pinned by |
 |---|---|---|---|---|
-| 1 | Parameter and injected member both in scope in the class body | three strategies, each wrong inside or outside the class | fixed by `promotedParameters`; then broken again in a different way by `rewriteConstructorParameters`, see "Constructor rewrite puts each parameter in scope twice" | `FieldStrategyTest`; cases `insideBody`, `implementsInherited`, `twoParameterLists` |
-| 2 | No link from an injected member to the source | navigation ends at the class; usages of the parameter miss everything outside | field references resolve to the parameter; Go to Declaration on a setter leads to the parameter and on `Foo.apply` to the constructor; usages of the parameter include `foo.n` and `foo.withN`. Left: named arguments of the injected `apply`, and `Foo(...)` without `.apply` | `DataClassCodeInsightTest` |
+| 1 | Parameter and injected member both in scope in the class body | three strategies, each wrong inside or outside the class | fixed by `promotedParameters` | `FieldStrategyTest`; cases `insideBody`, `implementsInherited`, `nestedClass`, `twoParameterLists` |
+| 2 | No link from an injected member to the source | navigation ends at the class; usages of the parameter miss everything outside | field references resolve to the parameter; Go to Declaration on a setter leads to the parameter, on `Foo.apply(...)` and `Foo(...)` to the constructor; usages of the parameter include `foo.n`, `foo.withN` and the named arguments of `apply` and of the setter. Left: see "Rename" and "`getNavigationElement`" below | `DataClassCodeInsightTest` |
 | 3 | The class is not final | no error on `class Sub extends Foo(1, "")` | fixed: `Illegal inheritance from final class 'Foo'` | case `isFinal`, `testClassIsFinal` |
 | 4 | `@data` matched by simple name | choice of the injector | unchanged | case `unrelatedAnnotation` |
 | 5 | Constructor keeps its default arguments | no error on `new Foo(s = "")` | fixed. `@since` keeps shorter argument lists valid; those are injected constructors | cases `applyHasNoDefaults`, `since` |
@@ -403,7 +405,7 @@ Rows not listed are unchanged from the table above (1 to 11, 14, 15 and 20 to 25
 | 6, 7, 9, 10 | Descriptors and key accessors on the companion | expressible, navigation ends at the class | Go to Declaration leads to the member or parameter; usages of a `@key` parameter include `Animal.get`, `Animal.getOption` and `Animal.name` | `OptimusNavigationTest` |
 | 5, 14 | `apply`, `uniqueInstance` | expressible, navigation ends at the class | Go to Declaration leads to the primary constructor | `OptimusNavigationTest` |
 | 12 | `@event`: member `validTime` | expressible | unchanged; still an injected member, because the appended parameter is not a `val` | case `event` |
-| 13 | `@event`: constructor takes `validTime` | workaround: a second, injected constructor | expressible with `rewriteConstructorParameters`; one constructor, too many or wrongly typed arguments are errors on both sides. The class body is affected by the doubled parameter | case `event` |
+| 13 | `@event`: constructor takes `validTime` | workaround: a second, injected constructor | expressible with `rewriteConstructorParameters`; one constructor, too many or wrongly typed arguments are errors on both sides | case `event` |
 | 16 | `@async @givenAnyRuntimeEnv val` outside an entity | half: `x$queued` added, `x` stays a stable val | expressible with `hiddenMembers`; `s.config.type` is an error on both sides | case `asyncLazyVal` |
 | 17 | `A => B @node` is `NodeFunctionN` | not expressible | expressible with `rewriteType`: arities 0 to 2, qualified annotation, `Function1[A, B @node]`, as parameter, result, val, var, alias, type argument, tuple component, class parameter, curried, parameter of a function type, with a type parameter | cases `nodeFunctionType`, `nodeFunctionTypePositions` |
 | 18 | `@key` and `@indexed` members are final | not expressible | expressible with `rewriteModifiers` for defs: `Method 'size' cannot override final member`. See "Final key members" for vals and for the scalac side | case `finalKey` |
@@ -411,34 +413,30 @@ Rows not listed are unchanged from the table above (1 to 11, 14, 15 and 20 to 25
 
 ### What still disagrees with scalac
 
-#### Constructor rewrite puts each parameter in scope twice
-
-With `rewriteConstructorParameters` returning anything, a reference to a constructor parameter from the class body has two targets, the written parameter and the rewritten one. A bare reference with an expected type still resolves; as a qualifier or operand it does not. This happens with and without `promotedParameters`.
+#### Rename of a constructor parameter
 
 ```scala
-@data class Bar(n: Int) { def sum = n + 1 }   // rewriteConstructorParameters = Some("(n: Int)")
+@data class Foo(n: Int, s: String) { def bare = n }
+object Use {
+  val foo: Foo = ???
+  val field = foo.n
+  val made = Foo(n = 1, s = "")
+  val madeNew = new Foo(n = 1, s = "")
+  val set = foo.withN(2)
+  val setNamed = foo.withN(n = 2)
+}
 ```
 
-scalac: compiles. IDE: `Cannot resolve overloaded method 'n'`, and `def u = n` has no type. The same in an event: `@event class Happened(val what: String, n: Int = 1) { def twice: Int = n * 2 }`; the `val` parameter `what` is not affected. Pinned by the `ide-only-error` markers in `insideBody`, `implementsInherited`, `twoParameterLists` and `event`, and by `testKnownLimitation_bareReferenceInBodyHasTwoTargets`, `..._referenceInNestedClassHasTwoTargets`, `..._bareReferenceInBodyHasNoType`.
+Renaming `n` to `count` renames the parameter, `bare`'s use, `foo.count`, `Foo(count = 1, ...)` and the named argument of the setter. Two lines are wrong afterwards:
 
-This is a regression against snapshot `c15da30c5b` for `@data`, where those cases had no markers. The injector keeps the rewrite so that the tests show it.
+- `foo.withN(2)` becomes `foo.count(2)`, and `foo.withN(n = 2)` becomes `foo.count(count = 2)`. A use of a member that `sourceElement` links to the parameter is rewritten to the parameter's new name. scalac after the rename wants `withCount`; the IDE has no way to know that from the hook. Leaving `withN` alone would keep the call a setter call and give one error per use that names the cause.
+- `new Foo(n = 1, s = "")` keeps `n`. The named argument refers to a parameter of the constructor as rewritten by `rewriteConstructorParameters`, and that parameter is not linked to the written one. A reference search on `n` misses it for the same reason.
 
-#### Named argument of an injected `apply`
-
-```scala
-@data class Foo(n: Int, s: String)
-object Use { val made = Foo(n = 1, s = "") }
-```
-
-A reference search on the parameter `n` finds the uses in the body, `foo.n` and `foo.withN(2)`, not the named argument. `sourceElement` links members, and the named argument refers to a parameter of the injected `apply`. Rename on the field leaves such arguments behind. Pinned by `testKnownLimitation_usagesOfTheParameterMissNamedArgumentsOfInjectedApply`.
-
-#### `Foo(...)` does not use the link of `apply`
-
-Go to Declaration on `Foo.apply(1, "")` leads to the primary constructor, as `sourceElement` says. On `Foo(1, "")` it leads to the class. Pinned by `testKnownLimitation_applyWithoutItsNameLeadsToTheClass`.
+Pinned by `testKnownLimitation_renameOfAParameter` and `testKnownLimitation_namedArgumentOfTheRewrittenConstructorIsNotAUsage`.
 
 #### `getNavigationElement` of an injected member is the member
 
-The link is followed by Go to Declaration and by the reference search, not by `resolve().getNavigationElement`, which still returns the injected, non-physical element. Seen in an earlier version of `testSetterLeadsToTheParameter`; not pinned by a test.
+Go to Declaration and the reference search follow `sourceElement`. `reference.resolve().getNavigationElement` still returns the injected element, which is not in a file, so anything that navigates from the resolved element instead of through Go to Declaration ends nowhere. Pinned by `testKnownLimitation_navigationElementOfASetterIsTheInjectedMethod`. Which actions of the IDE go that way was not examined.
 
 #### Final key members
 
@@ -454,8 +452,22 @@ For a `@key val` or `@indexed val` the same pipeline reports nothing when a subc
 #### Unchanged
 
 - The compiler plugin's own errors (row 19): `@node(tweak = true) def generic[A](a: A): Int = 0` in an entity gives `Optimus: (21206) @node with generic type can't be tweakable` from scalac and nothing in the IDE. Case `pluginErrors`.
-- Errors in injected text are not shown anywhere. A member whose injected body has an error gets the type `Nothing`.
+- Errors in injected text are not shown anywhere in the IDE. The kit now checks injected text itself, see below.
 - The message for too many constructor arguments names the written signature, not the rewritten one.
+
+### Checks on injected text
+
+The annotator runs on files, and injected text is in none, so the IDE shows no error for a mistake in it. On a case file the kit now takes every type definition and its companion, written or created by `needsCompanionObject`, collects `syntheticMethods`, `syntheticMembers` and `syntheticTypeDefinitions`, and fails the case when
+
+- a reference inside one of them does not resolve (the innermost, first one is reported),
+- a member's type cannot be computed, or
+- a member without a written type has the type `Nothing`, which is what a body with an error is given.
+
+[InjectorViolationCheckTest](src/test/scala/testkit/InjectorViolationCheckTest.scala) shows that `val typo = (???: Int).toString` and `val unknown: Missing = ???` are reported and `val fine = (??? : Int).toString` is not.
+
+On its first run the check found a mistake in the Optimus injector: the descriptor of `@node def generic[A](a: A): Int` was given the type `PropertyInfo1[Generic, A, Int]`, where `A` is not in scope. scalac has `PropertyInfo1[Generic, Any, Int]`, and `List[Any]` for a parameter of type `List[A]`; the injector now does the same (case `genericNode`).
+
+What this cannot see from outside the Scala plugin: type mismatches, wrong argument lists and missing implicits inside injected text, because those are found by the annotator and not by resolving. A hook-side answer would be a way to run the annotator over the injected members of a class and get the messages, at least under test.
 
 ### What went wrong on the way
 
@@ -474,7 +486,7 @@ For a `@key val` or `@indexed val` the same pipeline reports nothing when a subc
   OptimusInjector.hiddenMembers
   ```
 
-  The released hook does not have this path, because none of its methods is asked while the signatures of the same class are computed. The injector now uses `getActualDefaultExpression`. The listener does not report this, since no type was requested, and nothing cuts the recursion. `@entity class C { @node def f(a: Int): Int = a }` with the old injector reproduces it.
+  The released hook does not have this path, because none of its methods is asked while the signatures of the same class are computed. The injector now uses `getActualDefaultExpression`. Since snapshot `dec9296825` the inner question gets the answer of an injector that does nothing, and `onReentered` reports it; the kit fails the test.
 - **A stale library jar.** The test IDE keeps indexes between runs and served the old content of the stubs jar after it was rebuilt in place, so the IDE and scalac disagreed about the stubs themselves. The build now gives the IDE a copy of the jar named after its content.
 - **The `Nothing` in the lazily typed descriptor** was a missing space in generated text, described in "A signature that depends on an inferred type".
 - **An event with an auxiliary constructor does not compile** with the entity plugin against the stubs (`validTime is already defined as value validTime`), so the injector does nothing for auxiliary constructors of events.
