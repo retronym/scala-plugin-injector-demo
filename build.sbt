@@ -7,6 +7,13 @@ ThisBuild / intellijPluginName := "data-class-injector-demo"
 ThisBuild / intellijBuild      := "253.33514.17"
 ThisBuild / intellijPlatform   := IntelliJPlatform.IdeaCommunity
 
+// The Scala plugin to build and test against: a packaged plugin directory (one that has `lib/scalaCommunity.jar`),
+// here a snapshot with the extended SyntheticMembersInjector, or None for the released plugin from the Marketplace.
+// SCALA_PLUGIN_DIR overrides it; set it to the empty string for the released plugin.
+val scalaPluginDir: Option[File] =
+  sys.env.get("SCALA_PLUGIN_DIR").orElse(Some("/Users/jzaugg-virtus/.ScalaPluginIU/injector-hook-builds/c15da30c5b/Scala"))
+    .filter(_.nonEmpty).map(file)
+
 // What the code under test sees: scala-library and data-class as module libraries,
 // and scalac itself for the check that the samples mean what the tests say they mean.
 lazy val fixtures = project
@@ -87,10 +94,15 @@ lazy val root = project
     name    := "data-class-injector-demo",
     version := "0.1.0",
     scalacOptions ++= Seq("-deprecation", "-feature", "-release", "17"),
-    intellijPlugins ++= Seq(
-      "com.intellij.java".toPlugin,
-      "org.intellij.scala:2025.3.41".toPlugin,
-    ),
+    intellijPlugins += "com.intellij.java".toPlugin,
+    intellijPlugins ++= (if (scalaPluginDir.isEmpty) Seq("org.intellij.scala:2025.3.41".toPlugin) else Nil),
+    // A local plugin directory takes the place of the downloaded one: its jars on the classpath, and its parent
+    // directory as the place where the test IDE looks for plugins.
+    Compile / unmanagedJars ++= scalaPluginDir.toSeq.flatMap { dir =>
+      require((dir / "lib" / "scalaCommunity.jar").isFile, s"not a packaged Scala plugin: $dir")
+      ((dir / "lib") * "*.jar").get ++ ((dir / "lib" / "modules") * "*.jar").get
+    },
+    Test / javaOptions ++= scalaPluginDir.toSeq.map(dir => s"-Didea.plugins.path=${dir.getParentFile}"),
     libraryDependencies ++= Seq(
       "junit" % "junit" % "4.13.2" % Test,
       "com.github.sbt" % "junit-interface" % "0.13.3" % Test,
