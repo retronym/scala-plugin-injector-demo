@@ -62,16 +62,24 @@ abstract class ScalaFixtureTestCase(protected val config: KitConfig) extends Lig
 
   protected val Caret = "<caret>"
 
-  /** Each time an injector asked for a type while the Scala plugin was collecting members from it. */
-  private val typeRequests = scala.collection.mutable.LinkedHashSet.empty[String]
+  /**
+   * What an injector did that it must not: asked for a type while the Scala plugin was collecting members from
+   * it, or answered a question in a way that led to the same question again.
+   */
+  private val violations = scala.collection.mutable.LinkedHashSet.empty[String]
 
-  /** For a test that provokes such a request on purpose. */
-  protected def takeTypeRequests(): Seq[String] = { val taken = typeRequests.toSeq; typeRequests.clear(); taken }
+  /** For a test that provokes one on purpose. */
+  protected def takeInjectorViolations(): Seq[String] = violations.synchronized { val taken = violations.toSeq; violations.clear(); taken }
+
+  private def firstLine(element: com.intellij.psi.PsiElement): String = element.getText.linesIterator.nextOption().getOrElse("")
 
   override protected def setUp(): Unit = {
     super.setUp()
-    SyntheticMembersInjector.onTypeRequestedWhileCollecting = (injector, element) => typeRequests.synchronized {
-      typeRequests += s"${injector.getClass.getSimpleName} asked for the type of `${element.getText.linesIterator.nextOption().getOrElse("")}`"
+    SyntheticMembersInjector.onTypeRequestedWhileCollecting = (injector, element) => violations.synchronized {
+      violations += s"${injector.getClass.getSimpleName} asked for the type of `${firstLine(element)}` while members were collected"
+    }
+    SyntheticMembersInjector.onReentered = (injector, question, element) => violations.synchronized {
+      violations += s"${injector.getClass.getSimpleName}.$question for `${firstLine(element)}` led to the same question again"
     }
     config.supportSources.foreach { source =>
       myFixture.addFileToProject(s"support/${source.getFileName}", new String(Files.readAllBytes(source), UTF_8))
@@ -80,14 +88,16 @@ abstract class ScalaFixtureTestCase(protected val config: KitConfig) extends Lig
 
   /**
    * An injector that asks for a type while members are being collected can get an answer that depends on the
-   * members still missing, so every test of the kit fails if one does.
+   * members still missing. One whose answer leads to the same question gets the answer of an injector that does
+   * nothing for the inner question, and what was computed from that may be cached. Every test of the kit fails
+   * on either.
    */
   override protected def tearDown(): Unit = {
     SyntheticMembersInjector.onTypeRequestedWhileCollecting = null
-    val requests = takeTypeRequests()
+    SyntheticMembersInjector.onReentered = null
+    val found = takeInjectorViolations()
     super.tearDown()
-    if (requests.nonEmpty)
-      org.junit.Assert.fail(requests.mkString("an injector asked for a type while collecting members:\n", "\n", ""))
+    if (found.nonEmpty) org.junit.Assert.fail(found.mkString("\n", "\n", "\n"))
   }
 
   protected def configure(text: String): Unit =
