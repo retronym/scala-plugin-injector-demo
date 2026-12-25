@@ -1,12 +1,15 @@
 # scala-plugin-injector-demo
 
-A third-party IntelliJ plugin that teaches the Scala plugin about two things it cannot see for itself: the `@data` macro annotation of [data-class](https://github.com/retronym/data-class), and part of what the Optimus entity compiler plugin does to `@entity`, `@event` and `@embeddable` types. It is written against the extension point the Scala plugin offers for this, `SyntheticMembersInjector`, and tested headlessly against both the IDE and real scalac.
+A worked example for people who extend the Scala plugin for IntelliJ to understand a macro or compiler plugin of their own. It is a third-party IntelliJ plugin with a test kit, and it is here for four things:
 
-It exists to show what that extension point can and cannot express, and how short a test for such a plugin can be. `@data` is a useful first subject because it does something the extension point was not designed for: it turns plain constructor parameters into public members. The limitations found are listed below, each with a repro and the IDE's actual answer, and each is pinned by a test. The Optimus section has a table of what the hook can express, item by item.
+1. **Show how to use the existing extension point.** `SyntheticMembersInjector` is what the Scala plugin offers for code that a macro or compiler plugin generates. Two injectors use it: one for the `@data` macro annotation of [data-class](https://github.com/retronym/data-class), one for part of what the Optimus entity compiler plugin does to `@entity`, `@event` and `@embeddable` types. See [Writing an injector plugin](#writing-an-injector-plugin) and [Optimus: a compiler plugin as the second subject](#optimus-a-compiler-plugin-as-the-second-subject).
+2. **Motivate improvements to the extension point, then use the improved one.** Everything the released hook could not express for these two subjects is a repro with the IDE's actual answer, pinned by a test: [Limitations of the hook](#limitations-of-the-hook). PR 22 of retronym/intellij-scala adds methods to the hook for them, and this branch uses those methods in both injectors: [With the extended hook](#with-the-extended-hook), which ends with a [table of what still disagrees with scalac](#what-is-left-and-what-would-remove-it).
+3. **Show how to test such a plugin headlessly.** A test is one Scala file with its expectations in comments, given to both the IDE and real scalac, so the test fails when the IDE and the compiler disagree. No IDE window is opened. See [Writing a test](#writing-a-test).
+4. **Show how to choose test examples that reach the edge cases.** A call to a generated member from outside the class passes with almost any injector. See [Choosing cases](#choosing-cases) for the examples that found something, and why.
 
 Built against IntelliJ IDEA 2025.3 (build 253.33514.17) with sbt-idea-plugin 5.1.0-RC5.
 
-**This branch, `extended-hook`, does not build against a released Scala plugin.** It uses methods of `SyntheticMembersInjector` that exist only in PR 22 of retronym/intellij-scala, so it needs a locally built snapshot of the Scala plugin from that PR. [With the extended hook](#with-the-extended-hook) says how to point the build at one and what the new methods change, and ends with a [table of what still disagrees with scalac](#what-is-left-and-what-would-remove-it). Branch `main` is the same demo against the released Scala plugin 2025.3.41, and everything before that section describes the released hook.
+**This branch, `extended-hook`, does not build against a released Scala plugin.** It needs a locally built snapshot of the Scala plugin from PR 22; [What the branch needs](#what-the-branch-needs) says how to build one and point the build at it. Branch `main` is the same demo against the released Scala plugin 2025.3.41, and everything before [With the extended hook](#with-the-extended-hook) describes the released hook.
 
 ## Writing a test
 
@@ -89,6 +92,20 @@ Two problems in the build cost time and are worked around in `build.sbt`:
 
 - The test JVM loads the plugin from the packaged jar in `target/plugin` (`-Dplugin.path`), not from `target/classes`. `sbt test` repackages first, `sbt testOnly` does not, so `testOnly` ran the previously packaged injector.
 - Even when packaging ran, a recompiled class was left out of the jar (sbt-idea-plugin's incremental packaging). The build deletes `target/plugin` before packaging.
+
+## Choosing cases
+
+A case in which code outside the class calls a generated member passes with almost any injector. The cases that found something vary one of these:
+
+- **Where the reference is written.** Inside the class body, through `this`, through another instance, in a nested class, outside (`insideBody`, `nestedClass`, `outside`). A parameter and the member injected for it are both in scope only inside the class, so the first limitation below never shows from outside.
+- **What scalac rejects.** An injector that adds too much passes every positive case. Each feature has lines marked `// error`: a constructor call that relies on a removed default (`applyHasNoDefaults`), a subclass of a class the macro makes final (`isFinal`), `copy` and pattern matching on a class that is not a case class (`notACaseClass`), access to a private member (`explicitModifiers`).
+- **Types that are not written.** A generated signature that depends on an inferred result type (`inferredResultType`), and type parameters of the class or of a method (`generic`, `genericEntity`).
+- **What the user already wrote.** A companion that exists, a member the macro would generate that is already there or inherited, an auxiliary constructor (`existingCompanion`, `userCompanion`, `implementsInherited`, `auxiliaryConstructor`).
+- **What must be left alone.** An annotation of the same simple name from another package (`unrelatedAnnotation`, `notOptimus`).
+- **Nesting.** The annotated class inside an object or a class (`nestedInObject`, `nestedEntity`).
+- **More than errors.** Go to Declaration, Find Usages, Rename and completion have tests of their own in `DataClassCodeInsightTest`, because a member can resolve and type-check and still lead nowhere.
+- **Laziness.** An injector is asked for members while the members of the class are being computed. If it asks for a type, or for anything that needs the signatures of the class, the question comes back to it; the result is a `StackOverflowError` or slow highlighting, not a wrong answer, and only for some inputs. The kit fails any test in which an injector asks for a type while members are collected, or in which an injector's answer leads to the same question again. Methods with default arguments and methods that override were what triggered it: see [What went wrong on the way](#what-went-wrong-on-the-way).
+- **Mistakes in generated text.** The IDE shows no error for a mistake inside injected text; it shows a wrong type somewhere else, or nothing. The kit runs the plugin's annotator over every injected member of every case: see [Checks on injected text](#checks-on-injected-text).
 
 ## Running the tests
 
