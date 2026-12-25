@@ -182,17 +182,10 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
        |"""
 
   /**
-   * Renamed as they should be: the parameter, its uses as a field inside and outside the class, the named
-   * argument of the injected `apply` and the named argument of the setter.
-   *
-   * Two lines are wrong afterwards:
-   *  - `foo.withN(2)` becomes `foo.count(2)`, and the same for the named form. A use of a member linked with
-   *    `sourceElement` is rewritten to the new name of the source element. Right would be `withCount`; leaving
-   *    `withN` alone would at least keep the call a call of a setter.
-   *  - `new Foo(n = 1, ...)` keeps `n`. The named argument refers to a parameter of the rewritten constructor
-   *    (`rewriteConstructorParameters`), which is not linked to the written parameter.
+   * The setter keeps its name: nothing tells the IDE that `withN` is derived from `n`, and after the rename
+   * scalac wants `withCount`. That is one error per call, naming the setter.
    */
-  def testKnownLimitation_renameOfAParameter(): Unit = {
+  def testRenameOfAParameter(): Unit = {
     configure(BeforeRename)
     myFixture.renameElementAtCaret("count")
     assertEquals(
@@ -205,23 +198,22 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
         |  val foo: Foo = ???
         |  val field = foo.count
         |  val made = Foo(count = 1, s = "")
-        |  val madeNew = new Foo(n = 1, s = "")
-        |  val set = foo.count(2)
-        |  val setNamed = foo.count(count = 2)
+        |  val madeNew = new Foo(count = 1, s = "")
+        |  val set = foo.withN(2)
+        |  val setNamed = foo.withN(count = 2)
         |}
         |""".stripMargin,
       myFixture.getFile.getText)
   }
 
-  /** The same gap seen by a reference search: the named argument of `new Foo(n = ...)` is not a use of `n`. */
-  def testKnownLimitation_namedArgumentOfTheRewrittenConstructorIsNotAUsage(): Unit = {
+  def testUsagesIncludeNamedArgumentsOfConstructorApplyAndSetter(): Unit = {
     configure(BeforeRename)
     val parameter = PsiTreeUtil.getParentOfType(
       myFixture.getFile.findElementAt(myFixture.getCaretOffset), classOf[ScClassParameter], false)
     val usages = ReferencesSearch.search(parameter).findAll().asScala.toSeq
       .sortBy(_.getElement.getTextOffset).map(_.getElement.getParent.getText)
     assertEquals(
-      Seq("def bare = n", "def viaThis = this.n", "val field = foo.n", "n = 1", "foo.withN(2)", "foo.withN(n = 2)", "n = 2"),
+      Seq("def bare = n", "def viaThis = this.n", "val field = foo.n", "n = 1", "n = 1", "foo.withN(2)", "foo.withN(n = 2)", "n = 2"),
       usages)
   }
 
