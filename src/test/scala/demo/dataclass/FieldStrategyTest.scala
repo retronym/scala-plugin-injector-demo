@@ -8,7 +8,7 @@ import org.junit.Assert._
  * None of them gives a clean file both inside and outside the class, which is the central limitation
  * of the hook for annotations like `@data`.
  */
-class FieldStrategyTest extends DataClassTestBase {
+class FieldStrategyTest extends testkit.ScalaFixtureTestCase(DataClassCases.Config) {
 
   private val Outside =
     """import dataclass.data

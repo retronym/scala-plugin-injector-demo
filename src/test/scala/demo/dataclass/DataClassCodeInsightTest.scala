@@ -10,44 +10,17 @@ import org.junit.Assert._
 
 import scala.jdk.CollectionConverters._
 
-/** Completion, inferred types and reference targets for code using `@data`. */
-class DataClassCodeInsightTest extends DataClassTestBase {
+/**
+ * What the case files cannot say with a marker: which element a reference resolves to, where navigation
+ * leads and what a reference search finds.
+ */
+class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCases.Config) {
 
   private val Header =
     """import dataclass.data
       |
       |@data class Foo(n: Int, s: String)
       |"""
-
-  // -- inferred types ---------------------------------------------------------------------------
-
-  def testTypeOfField(): Unit =
-    assertEquals("Int", typeOfSelection(Header + "object Use { val foo: Foo = ???; <selection>foo.n</selection> }"))
-
-  def testTypeOfSetter(): Unit =
-    assertEquals("Foo", typeOfSelection(Header + "object Use { val foo: Foo = ???; <selection>foo.withN(1)</selection> }"))
-
-  def testTypeOfApply(): Unit =
-    assertEquals("Foo", typeOfSelection(Header + """object Use { <selection>Foo(1, "")</selection> }"""))
-
-  def testTypeOfGenericField(): Unit =
-    assertEquals("String", typeOfSelection(
-      """import dataclass.data
-        |@data class Box[T](value: T)
-        |object Use { <selection>Box("a").withValue("b").value</selection> }
-        |"""))
-
-  // -- completion -------------------------------------------------------------------------------
-
-  def testCompletionOutside(): Unit = {
-    val names = completionsAt(Header + s"object Use { val foo: Foo = ???; foo.$Caret }")
-    assertEquals(Seq("n", "s", "withN", "withS"), names.filter(Set("n", "s", "withN", "withS", "copy")).sorted)
-  }
-
-  def testCompletionOnCompanion(): Unit = {
-    val names = completionsAt(Header + s"object Use { Foo.$Caret }")
-    assertEquals(Seq("apply"), names.filter(Set("apply", "unapply")).distinct)
-  }
 
   // -- what a reference to a field resolves to ---------------------------------------------------
 
@@ -109,7 +82,7 @@ class DataClassCodeInsightTest extends DataClassTestBase {
 
   /** Should be `Int`. With two targets the reference has no type. */
   def testKnownLimitation_bareReferenceInBodyHasNoType(): Unit =
-    assertEquals("<no type: Failure(Cannot resolve expression)>", typeOfSelection(
+    assertEquals("<no type>", typeOfSelection(
       """import dataclass.data
         |@data class Foo(n: Int, s: String) { def m = <selection>n</selection> }
         |"""))

@@ -43,12 +43,16 @@ lazy val root = project
     // Lets the fixture read the JDK and the jars sbt resolved, which are outside the test project.
     Test / javaOptions += "-DNO_FS_ROOTS_ACCESS_CHECK=true",
     Test / javaOptions ++= {
-      val all      = (fixtures / Compile / dependencyClasspath).value.map(_.data)
-      val compiler = (fixtures / scalaInstance).value.allJars.toSeq
+      val libraries = (fixtures / Compile / dependencyClasspath).value.map(_.data)
+      val driver    = (fixtures / Compile / fullClasspath).value.map(_.data)
+      def isCompiler(f: File) = f.getName.startsWith("scala-compiler") || f.getName.startsWith("scala-reflect")
       def path(fs: Seq[File]) = fs.map(_.getAbsolutePath).mkString(java.io.File.pathSeparator)
       Seq(
-        s"-Ddemo.library.classpath=${path(all.filterNot(f => f.getName.startsWith("scala-compiler") || f.getName.startsWith("scala-reflect")))}",
-        s"-Ddemo.scalac.classpath=${path((compiler ++ all).distinct)}",
+        s"-Ddemo.cases=${baseDirectory.value / "src" / "test" / "cases"}",
+        // What the code in a test case sees, in the IDE and in scalac.
+        s"-Ddemo.library.classpath=${path(libraries.filterNot(isCompiler))}",
+        // scalac itself and testkit.ScalacDriver.
+        s"-Ddemo.scalac.classpath=${path(driver)}",
       )
     },
   )
