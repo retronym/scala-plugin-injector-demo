@@ -148,13 +148,15 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
     assertEquals(Seq(Parameter), declarationsAtCaret(Header + s"object Use { val foo: Foo = ???; foo.with${Caret}N(1) }"))
   }
 
-  /**
-   * Should be the parameter. Go to Declaration and the reference search follow `sourceElement`; the element that
-   * the reference resolves to still names itself as where to navigate, and it is not in a file.
-   */
-  def testKnownLimitation_navigationElementOfASetterIsTheInjectedMethod(): Unit = {
+  def testNavigationElementOfASetterIsTheParameter(): Unit = {
     val target = referenceAtCaret(Header + s"object Use { val foo: Foo = ???; foo.with${Caret}N(1) }").resolve()
-    assertEquals("injected ScFunctionDefinition withN", describe(target.getNavigationElement))
+    assertEquals(Parameter, describe(target.getNavigationElement))
+  }
+
+  /** `productArity` is linked to nothing written. */
+  def testNavigationElementOfAMemberWithoutASourceIsTheClass(): Unit = {
+    val target = referenceAtCaret(Header + s"object Use { val foo: Foo = ???; foo.product${Caret}Arity }").resolve()
+    assertEquals("ScClass Foo", describe(target.getNavigationElement))
   }
 
   def testApplyLeadsToTheConstructor(): Unit =
