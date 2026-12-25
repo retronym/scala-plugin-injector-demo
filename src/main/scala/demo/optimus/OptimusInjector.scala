@@ -177,9 +177,7 @@ object OptimusInjector {
   private def nestedPropertyInfos(top: ScTypeDefinition): Seq[String] = top match {
     case obj: ScObject if obj.isTopLevel =>
       nestedEntities(obj, Nil).flatMap { case (entity, path) =>
-        // Qualified from the top: in injected text a function or tuple type over a bare member of the class
-        // injected into, such as `Inner => R`, is read as `Any => R`.
-        val storable = new Storable(entity, isEvent = false, qualifier = (obj.name +: path).map(_ + ".").mkString)
+        val storable = new Storable(entity, isEvent = false, qualifier = path.map(_ + ".").mkString)
         storable.propertyInfos(suffix = if (storable.isObject) "_info" else "", prefix = (path :+ entity.name).mkString("", "_", "_"))
       }
     case _ => Nil
