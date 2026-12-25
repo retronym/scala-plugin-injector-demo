@@ -1,8 +1,8 @@
 # scala-plugin-injector-demo
 
-A third-party IntelliJ plugin that teaches the Scala plugin about the `@data` macro annotation of [data-class](https://github.com/retronym/data-class), written against the extension point the Scala plugin offers for this, `SyntheticMembersInjector`, and tested headlessly.
+A third-party IntelliJ plugin that teaches the Scala plugin about two things it cannot see for itself: the `@data` macro annotation of [data-class](https://github.com/retronym/data-class), and part of what the Optimus entity compiler plugin does to `@entity`, `@event` and `@embeddable` types. It is written against the extension point the Scala plugin offers for this, `SyntheticMembersInjector`, and tested headlessly against both the IDE and real scalac.
 
-It exists to show what that extension point can and cannot express. `@data` is a useful subject because it does something the extension point was not designed for: it turns plain constructor parameters into public members. The limitations found are listed at the end, each with a repro and the IDE's actual answer, and each is pinned by a test.
+It exists to show what that extension point can and cannot express, and how short a test for such a plugin can be. `@data` is a useful first subject because it does something the extension point was not designed for: it turns plain constructor parameters into public members. The limitations found are listed below, each with a repro and the IDE's actual answer, and each is pinned by a test. The Optimus section has a table of what the hook can express, item by item.
 
 Built against IntelliJ IDEA 2025.3 (build 253.33514.17) and the released Scala plugin 2025.3.41, with sbt-idea-plugin 5.1.0-RC5.
 
@@ -96,7 +96,7 @@ sbt test
 ```
 
 ```bash
-sbt "testOnly demo.dataclass.DataClassHighlightingTest"
+sbt "testOnly demo.optimus.OptimusCases"
 ```
 
 On the machine this was written on:
@@ -278,12 +278,90 @@ scalac accepts the first and rejects the second (`multiple constructors for Foo 
 
 Tests: cases `since`, `applyHasNoDefaults`.
 
+## Optimus: a compiler plugin as the second subject
+
+`@data` is a macro annotation on one class. The Optimus entity plugin ([optimus-cirrus](https://github.com/morganstanley/optimus-cirrus), project `entityplugin`) is a scalac plugin whose phase before namer rewrites every `@entity`, `@event` and `@embeddable` type and whose namer hook adds property descriptors to companions. [OptimusInjector](src/main/scala/demo/optimus/OptimusInjector.scala) models a subset of that with the same hook, and [src/test/cases/optimus](src/test/cases/optimus) checks it with the same kit:
+
+```scala
+import optimus.graph._
+import optimus.platform._
+import optimus.platform.storable._
+
+@stored @entity class Animal(@key val name: String, @indexed val city: String, val legs: Int, weight: Double) {
+  val sound: String = ""
+  private[this] val hidden: Int = 0
+}
+
+object Use {
+  val companion: KeyedEntityCompanionBase[Animal] = Animal
+  val animal = /*<*/Animal.get("rex")/*>: Animal*/
+  val name = /*<*/Animal.name/*>: UniqueIndexPropertyInfo[Animal, String]*/
+  val found = /*<*/Animal.city.find("London")/*>: Iterable[Animal]*/
+  val wrongKey = Animal.get(1) // error
+  val noWeight = Animal.weight // error
+
+  /*<*/Animal/*>. get, getOption, makeKey, name, city, legs, apply*/
+}
+```
+
+### What the scalac side is for these cases
+
+The Optimus artifacts are not on Maven Central (no `com.ms*` Optimus artifacts, no `entityplugin`), so:
+
+- **The compiler plugin is the real one.** The build compiles `entityplugin` and the staging plugin it depends on from a local checkout of optimus-cirrus (`OPTIMUS_CIRRUS_HOME`, default `~/code/morganstanley/optimus-cirrus`; commit `ed0aab2e` here) for Scala 2.13.18. Two source files are left out or regenerated because they use profiler hooks that exist only in Morgan Stanley's scalac (`Profiler.scala`, and three lines of `PluginData.scala`).
+- **The platform is stubs.** [optimus/stubs](optimus/stubs/src/main) has hand-written stand-ins for the annotations, `Entity`, `BusinessEvent`, the companion base traits, `PropertyInfoN`, the index descriptors and `PluginSupport`, with the real names and type parameters and none of the behaviour. They were written from reading the checkout, then extended until the plugin stopped failing on missing classes. A wrong stub signature would make both sides agree on something the real platform rejects.
+- **scalac stops after typer** (`-Ystop-after:typer`). The plugin's later phases need far more of the platform than the stubs have. Everything the injector models is in place by the end of typer; errors that scalac or the plugin report later (refchecks, the plugin's own post-typer checks) are not compared.
+- Without a checkout, `demo.optimus.plugin.classpath` is empty and the Optimus cases run against the IDE only.
+
+### What the hook can express
+
+"Expressible" means through the four methods of `SyntheticMembersInjector` as released. "Workaround" means the IDE ends up accepting what scalac accepts, by a route other than modelling what the compiler does.
+
+| # | What the compiler plugin does | Hook | How, or what is missing | Case |
+|---|---|---|---|---|
+| 1 | Adds the parent `Entity`, `BusinessEvent` (and `ContainedEvent`), `Embeddable` | expressible | `injectSupers`. Injected parents always come last; the plugin puts `Entity` first for a trait. | `entity`, `event`, `embeddable` |
+| 2 | Leaves `$info`, `dal$entityRef` and others abstract in `Entity` and `BusinessEvent`; a phase after typer reparents the class to an implementation | workaround | A second injected parent that implements them. The platform ships such traits for its own IDE extension (`intellij.only.DoNotUseIJCompileTimeEntityInjectedImplementation`, `...EventInjectedImplementation`). Without it the IDE reports the message quoted below. | every entity case |
+| 3 | Creates a companion when none is written | expressible | `needsCompanionObject` | `entity`, `userCompanion` |
+| 4 | Gives the companion the parent `EntityCompanionBase[T]`, `KeyedEntityCompanionBase[T]`, `EventCompanionBase[T]`, `EmbeddableCompanionBase`, `EmbeddableTraitCompanionBase` | expressible | `injectSupers` on the companion, written or synthetic. The demo uses the trait `KeyedEntityCompanionBase` where the plugin uses the class `KeyedEntityCompanionCls` for a synthesized companion. | `storedEntity`, `userCompanion`, `event`, `embeddable` |
+| 5 | `apply` and `uniqueInstance` on the companion for each constructor, primary and auxiliary, with type parameters, all parameter lists and defaults | expressible | `injectFunctions`. Default values are written as `???`: only their presence matters. Not done: copying the constructor's access modifier. | `entity`, `genericEntity`, `auxiliaryConstructor` |
+| 6 | A property descriptor on the companion for each `@node` member and each stored val (`PropertyInfoN`, `TwkPropertyInfoN`, `ReallyNontweakablePropertyInfo`, the index variants) | expressible when the member's type is written | `injectMembers` on the companion. The descriptor's type contains the member's result type. An injector returns source text, so for `@node def twice = x * 2` it would have to ask the IDE for the inferred type while the companion's members are being computed; the demo leaves such members out. | `propertyInfos`, `storedEntity`, `inferredResultType` |
+| 7 | For an `@entity object`, descriptors on the object itself, named `<member>_info` | expressible | `injectMembers` | `entityTraitAndObject` |
+| 8 | For a nested entity, descriptors on the outermost companion named `I1_I2_<member>`, with forwarders on the nested companion | expressible; half done | The nested companion gets the descriptor directly, so `Outer.Inner.twice` works. The `Outer.Inner_twice` name is not implemented. | `nestedEntity` |
+| 9 | `@key`: `makeKey`, `get`, `getOption`, `get$queued`, `getOption$queued` on the companion, one parameter per key component | expressible | `injectFunctions`. The plugin types each parameter as `this.<component>.PropType`; the injector writes the component's declared type. For `@key def k = (a, b)` it reads the component names from the body, as the plugin does. | `storedEntity`, `compoundKey`, `eventKey` |
+| 10 | Index descriptors on the companion (`x$keyInfo`, or the name of a key or index def) and `$keyInfo` | expressible | `injectMembers` | `compoundKey` |
+| 11 | `getTyped`, `getOptionTyped` for a generic keyed entity | expressible; not done | | |
+| 12 | `@event`: public member `validTime: Instant` | expressible | `injectMembers`, written without `override`, because `injectMembers` discards members that have it | `event` |
+| 13 | `@event`: appends `validTime: Instant = storeContext` to every constructor | workaround | The hook cannot change a written constructor. `injectFunctions` accepts a constructor, so the injector adds `def this(<same parameters>, validTime: Instant) = this(...)` beside it. `new E(a)`, `new E(a, n, t)` and `new E(a, validTime = t)` then resolve. The IDE has two constructors where scalac has one. | `event` |
+| 14 | `@event`: `uniqueInstance` with the extra parameter, no `apply`, `projected` | expressible | `injectFunctions` | `event` |
+| 15 | `@embeddable`: parent, companion, companion parent; no `apply` beyond the case class's own | expressible | | `embeddable` |
+| 16 | `@async @givenAnyRuntimeEnv val x` outside an entity: replaced by a private lazy holder, `def x$queued` and `def x` | half | `x$queued` is added. Turning the written `val x` into a `def` is not expressible: the hook adds members and cannot replace one. The difference shows only where `x` is used as a stable path. | `asyncLazyVal` |
+| 17 | Rewrites the type `A => B @node` to `NodeFunction1[A, B]` wherever it is written | not expressible | The hook adds members and parents to a type definition. It has no say over a type written in a signature. The platform's answer for its own extension is a trait of implicit conversions between the two forms (`intellij.only.DoNotUseIJNodeFunctionConversions`); how that trait gets into implicit scope is not in the open-source tree, and the demo does not use it. | `nodeFunctionType` |
+| 18 | Makes `@key` and `@indexed` members `final`; clears `INTERFACE` on entity traits | not expressible | No hook for modifiers. Same as limitation 3 for `@data`. | |
+| 19 | Reports its own errors, for example a tweakable node with type parameters, `@entity case class`, `@key` outside a stored entity | not expressible | The hook describes members. Errors need an annotator or inspection, which is a different extension point. | `pluginErrors` |
+| 20 | Recognises annotations by name: bare `@entity`, or qualified with `optimus.platform` | expressible | The injector does the same, so here matching by name is the compiler's own behaviour and not a shortcut (compare limitation 4). | `notOptimus` |
+| 21 | Does not promote plain constructor parameters to members | nothing to do | So the collision of limitation 1 does not arise for Optimus types. | `storedEntity` |
+| 22 | `@node def f: T` keeps its signature; `f$queued`, `f$newNode`, node classes come after typer | nothing to do | Source code cannot refer to them. | `entity` |
+| 23 | `@node(exposeArgTypes = true)`: inner trait `f$node` | expressible; not done | `injectInners` | |
+| 24 | `@backed`: `backed$foo` and `foo_:=`; `@reified`, `@projected`, `@embeddable(projected = true)`: `foo$reified`, `foo$md` on the companion; events: `x$init` | expressible; not done | Fixed result types, same shape as rows 6 and 9 | |
+| 25 | Rewrites `(new X { ... }): @entity` to a named local class; evaluates `if (cond: @staged)` at parse time | not expressible | Both change expressions, not type definitions. | |
+
+The IDE's messages for the one-sided lines:
+
+- Row 2, with the second parent left out: `Class 'Foo' must either be declared abstract or implement abstract member 'dal$entityRef: EntityReference' in 'optimus.platform.storable.Entity'`. Objects and companions are not reported for the abstract `info`.
+- Row 6, `Calc.twice` where `@node def twice = x * 2`: `Cannot resolve symbol twice`.
+- Row 8, `Outer.Inner_twice`: `Cannot resolve symbol Inner_twice`.
+- Row 17, passing a `NodeFunction1[Int, String]` to `def run(f: Int => String @node)`: `Type mismatch, expected: Int => String, actual: NodeFunction1[Int, String]`.
+- Row 19: scalac reports `Optimus: (21206) @node with generic type can't be tweakable`; the IDE reports nothing.
+
+What stands out against `@data`: most of what this plugin does before typer is additive on companions, which is what the hook is good at. The gaps are the three places where the plugin changes something that was written (a constructor, a val, a type), and the one place where an injected signature needs an inferred type.
+
 ## What was not verified
 
 - The plugin was only exercised through the headless tests. It was not installed in a running IDE, so what the editor does on Ctrl-click or Rename is inferred from the resolve and reference-search results above.
 - Scala 2.13 only. Macro annotations do not exist in Scala 3.
 - `SyntheticMembersInjector.injectMembers` drops any injected member that has the `override` modifier (read in the Scala plugin's source, not exercised here).
-- `@data(cachedHashCode = true)`, `settersCallApply`, and the secondary constructors that `@since` generates are not modelled. In the Scala plugin's source, `ScConstructorOwner.secondaryConstructors` includes injected functions, so `injectFunctions("def this(...) = ...")` may add them; that was not tried, and it would not remove the defaults.
+- `@data(cachedHashCode = true)`, `settersCallApply`, and the secondary constructors that `@since` generates are not modelled. `injectFunctions` does accept a constructor (the Optimus injector uses that for events), so they could be added; that would not remove the defaults.
+- Optimus: the platform side of the scalac comparison is stubs, and scalac stops after typer; see that section. Generic entities are covered for `apply` and `uniqueInstance` only. The real, closed-source IDE extension for Optimus was not available, so nothing here says what it does beyond the three `intellij.only` traits in the open-source tree.
 
 ## Appendix: what the build and the tests need from outside
 
@@ -300,6 +378,8 @@ Everything below is fetched on the first `sbt test`. After that the tests ran wi
 | sbt-idea-plugin | `org.jetbrains.scala:sbt-idea-plugin:5.1.0-RC5` with about 60 transitive jars (Coursier, Bouncy Castle, plexus-archiver, kotlin-stdlib, marketplace-zip-signer, ...) | Maven Central | about 40 MB | convenience only; it downloads and unpacks the three items above and computes the classpath and the JVM options below |
 | Scala for the test cases | `org.scala-lang:scala-library`, `scala-reflect`, `scala-compiler:2.13.18`, with `org.jline:jline:3.29.0` and `net.java.dev.jna:jna` | Maven Central | 22 MB | scala-library yes; the compiler only for the scalac side of the kit |
 | library under test | `io.github.alexarchambault:data-class_2.13:0.2.6` | Maven Central | 56 KB | yes |
+| Optimus entity plugin | sources of `entityplugin`, `stagingplugin`, `alarms`, `spray_json`, `scala_compat` in a checkout of `github.com/morganstanley/optimus-cirrus` | not published; a local checkout | 2 MB and 1.3 MB as jars | only for the scalac side of the Optimus cases |
+| libraries the entity plugin needs | `com.typesafe:config:1.4.3`, `org.scala-lang.modules:scala-collection-compat_2.13:2.12.0`, `scala-parallel-collections_2.13:1.0.4` | Maven Central | about 2 MB | with the plugin |
 | test runner | `junit:junit:4.13.2`, `org.hamcrest:hamcrest-core:1.3`, `com.github.sbt:junit-interface:0.13.3`, `org.scala-sbt:test-interface:1.0`, `org.opentest4j:opentest4j:1.3.0` | Maven Central | under 1 MB | JUnit 4 and opentest4j yes (the IDE's test framework uses both); junit-interface is sbt's adapter |
 
 The test JVM is forked on the JBR with the IDE's `lib` jars, the Java plugin's and the Scala plugin's jars and the test classes on the classpath. sbt-idea-plugin supplies about fifty system properties and JVM flags copied from the IDE's own launcher, plus 49 `--add-opens` / `--add-exports`. `sbt "show root/Test/javaOptions"` prints them. The ones that tie the JVM to files on disk are:
@@ -323,11 +403,14 @@ The test JVM is forked on the JBR with the IDE's `lib` jars, the Java plugin's a
 -Xmx2048m
 ```
 
-The build adds four of its own:
+The build adds its own:
 
 ```text
 -DNO_FS_ROOTS_ACCESS_CHECK=true       lets the fixture read the JDK and the library jars, which are outside the test project
 -Ddemo.cases=<project>/src/test/cases
 -Ddemo.library.classpath=...          scala-library and data-class: the classpath of a test case, for the IDE and for scalac
 -Ddemo.scalac.classpath=...           scala-compiler and testkit.ScalacDriver
+-Ddemo.optimus.library.classpath=...  scala-library and the Optimus stubs
+-Ddemo.optimus.plugin.classpath=...   the entity plugin and what it needs; empty without a checkout
+-Ddemo.optimus.staging.classpath=...  its staging half, which must also be on the compilation classpath
 ```
