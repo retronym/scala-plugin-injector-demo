@@ -1,12 +1,13 @@
 package demo.optimus
 
 import org.jetbrains.plugins.scala.lang.psi.api.base.types.{ScAnnotTypeElement, ScFunctionalTypeElement, ScParameterizedTypeElement, ScParenthesisedTypeElement, ScTupleTypeElement, ScTypeElement}
-import org.jetbrains.plugins.scala.lang.psi.api.base.{ScAnnotation, ScAnnotationsHolder}
+import com.intellij.psi.PsiElement
+import org.jetbrains.plugins.scala.lang.psi.api.base.{ScAnnotation, ScAnnotationsHolder, ScModifierList}
 import org.jetbrains.plugins.scala.lang.psi.api.expr.{ScAssignment, ScExpression, ScParenthesisedExpr, ScReferenceExpression, ScThisReference, ScTuple}
 import org.jetbrains.plugins.scala.lang.psi.api.statements.params.{ScClassParameter, ScParameter}
 import org.jetbrains.plugins.scala.lang.psi.api.statements.{ScFunction, ScFunctionDefinition, ScValue}
 import org.jetbrains.plugins.scala.lang.psi.api.toplevel.ScModifierListOwner
-import org.jetbrains.plugins.scala.lang.psi.api.toplevel.typedef.{ScClass, ScObject, ScTrait, ScTypeDefinition}
+import org.jetbrains.plugins.scala.lang.psi.api.toplevel.typedef.{ScClass, ScMember, ScObject, ScTrait, ScTypeDefinition}
 import org.jetbrains.plugins.scala.lang.psi.impl.toplevel.typedef.SyntheticMembersInjector
 
 /**
@@ -42,7 +43,6 @@ final class OptimusInjector extends SyntheticMembersInjector {
   }
 
   override def injectFunctions(source: ScTypeDefinition): Seq[String] = source match {
-    case Storable(s) => s.eventConstructors
     case obj: ScObject =>
       companionClass(obj) match {
         case Some(Storable(s)) => s.companionInfo ++ s.creationMethods ++ s.keyMethods
@@ -51,6 +51,35 @@ final class OptimusInjector extends SyntheticMembersInjector {
     case _ => asyncLazyVals(source).flatMap { case (name, tpe) =>
       Seq(s"def $name: $tpe = $Rhs", s"def $name$$queued: $GraphPkg.NodeFuture[$tpe] = $Rhs")
     }
+  }
+
+  /** A `@key` or `@indexed` def of an entity or event is final. */
+  override def rewriteModifiers(owner: ScModifierListOwner, written: ScModifierList): Option[String] = owner match {
+    case f: ScFunctionDefinition if (has(f, "key") || has(f, "indexed")) && !written.getText.split("\\s+").contains("final") &&
+      Option(f.containingClass).collect { case c: ScTypeDefinition => c }.exists(c => has(c, "entity") || has(c, "event")) =>
+      Some((written.getText + " final").trim)
+    case _ => None
+  }
+
+  /** The primary constructor of an event takes `validTime` after the written parameters. */
+  override def rewriteConstructorParameters(source: ScClass): Option[String] = source match {
+    case Storable(s) => s.eventPrimaryConstructor
+    case _           => None
+  }
+
+  /** A descriptor or key accessor stands for the member it describes, a creation method for the constructor. */
+  override def sourceElement(source: ScTypeDefinition, injected: ScMember): Option[PsiElement] = {
+    val storable = source match {
+      case Storable(s)   => Some(s)
+      case obj: ScObject => companionClass(obj).collect { case Storable(s) => s }
+      case _             => None
+    }
+    val name = injected match {
+      case v: ScValue    => v.declaredNames.headOption
+      case f: ScFunction => Some(f.name)
+      case _             => None
+    }
+    for (s <- storable; n <- name; element <- s.sourceOf(n)) yield element
   }
 
   /** `@async @givenAnyRuntimeEnv val x: T` outside an entity is replaced by `def x: T` and `def x$queued`. */
@@ -267,15 +296,16 @@ object OptimusInjector {
       }
 
     /**
-     * The compiler plugin appends `validTime` to each constructor of an event. A constructor cannot be changed
-     * from here, so each one gets a sibling that takes the extra argument.
+     * The compiler plugin appends `validTime` to the constructor of an event. An event with an auxiliary constructor
+     * does not compile (`validTime is already defined`), so there is nothing to do for those.
      */
-    def eventConstructors: Seq[String] =
-      if (!isEvent || isAbstract) Nil
-      else constructors.flatMap(_.headOption).map { case (params, isImplicit) =>
-        // Without a default for `validTime`, so that a call that leaves it out still resolves to the written constructor.
-        val clause = clausesText(Seq((params :+ validTimeParam.copy(hasDefault = false), isImplicit)), withDefaults = true)
-        s"def this$clause = this(${params.map(_.name).mkString(", ")})"
+    def eventPrimaryConstructor: Option[String] =
+      if (!isEvent || isAbstract) None
+      else clazz.flatMap(_.constructor).map { c =>
+        val clauses = c.parameterList.clauses.map(cl => (cl.unsafeClassParameters.map(_.getText), cl.isImplicit))
+        val first   = clauses.headOption.filterNot(_._2).fold(Seq.empty[String])(_._1) :+ s"validTime: $Instant = $Rhs"
+        val rest    = if (clauses.headOption.exists(!_._2)) clauses.drop(1) else clauses
+        first.mkString("(", ", ", ")") + rest.map { case (ps, isImplicit) => ps.mkString(if (isImplicit) "(implicit " else "(", ", ", ")") }.mkString
       }
 
     def validTime: Seq[String] =
@@ -381,6 +411,15 @@ object OptimusInjector {
         keys.headOption.filterNot(_ => isEvent).flatMap(key).map { k =>
           s"val $$keyInfo: _root_.optimus.entity.IndexInfo[$entityType, ${k.keyType}] = $Rhs"
         }
+
+    /** The written element that the injected member of this name stands for. */
+    def sourceOf(injected: String): Option[PsiElement] = injected match {
+      case "apply" | "uniqueInstance" => clazz.flatMap(_.constructor)
+      case "makeKey" | "get" | "getOption" | "get$queued" | "getOption$queued" | "$keyInfo" => keys.headOption.map(_.holder)
+      case other =>
+        val name = other.stripSuffix("$keyInfo").stripSuffix("_info")
+        members.find(_.name == name).map(_.holder)
+    }
 
     def keyMethods: Seq[String] = keys.headOption.flatMap(key).toSeq.flatMap { k =>
       Seq(
