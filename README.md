@@ -373,7 +373,7 @@ What stands out against `@data`: most of what this plugin does before typer is a
 
 ## With the extended hook
 
-This branch (`extended-hook`) builds against a snapshot of the Scala plugin whose `SyntheticMembersInjector` has more methods (retronym/intellij-scala PR 22, commit `6bf6f67379`), instead of the released plugin. `scalaPluginDir` in [build.sbt](build.sbt) names the packaged plugin directory; the environment variable `SCALA_PLUGIN_DIR` overrides it. The sections above describe the released hook and are kept as written; this section says what changed. All suites pass against the snapshot.
+This branch (`extended-hook`) builds against a snapshot of the Scala plugin whose `SyntheticMembersInjector` has more methods (retronym/intellij-scala PR 22, commit `497d364ea5`), instead of the released plugin. `scalaPluginDir` in [build.sbt](build.sbt) names the packaged plugin directory; the environment variable `SCALA_PLUGIN_DIR` overrides it. The sections above describe the released hook and are kept as written; this section says what changed. All suites pass against the snapshot.
 
 | New method | `@data` | Optimus |
 |---|---|---|
@@ -419,19 +419,15 @@ Rows not listed are unchanged from the table above (1 to 4, 15, 20 to 22 and 25)
 
 ### What still disagrees with scalac
 
-#### A function or tuple type over a member of the class is read with `Any`
+#### What is left, and what would remove it
 
-```scala
-object O { type A = String; class C }
-// injected into O:
-val local = { val c: C = null; c }      // O.C
-val applied: Function1[C, Int] = null   // O.C => Int
-val function: C => Int = null           // Any => Int; scalac: O.C => Int
-val tuple: (C, A) = null                // (Any, Any); scalac: (O.C, String)
-val qualified: O.C => Int = null        // O.C => Int
-```
-
-In injected text, `=>` and tuple syntax over a bare name that is a member of the class injected into (a nested class, a type alias) give `Any` in its place. A type parameter of the class, a top-level class, the applied form `Function1[C, Int]` and a qualified name are read correctly. The annotator reports nothing for `function` and `tuple`; where such a type meets a lambda, as in `{ def info[R](member: Inner => R) = ???; info((entity: Inner) => entity.x) }`, it says `Type mismatch, expected: Any, actual: Inner`. A local definition inside an injected member does see the members of the class since `6bf6f67379` (`local` above), so this is what the qualifier in `nestedPropertyInfos` is still needed for: without it `nestedEntity` fails with `Outer.Inner_inferred: PropertyInfo0[Outer.Inner, Nothing]`. Pinned by `testKnownLimitation_functionAndTupleTypesLoseMembersOfTheClass`.
+| Where | Disagreement | What would remove it |
+|---|---|---|
+| `testKnownLimitation_navigationElementOfASetterIsTheInjectedMethod` | `resolve().getNavigationElement` of an injected member is the member, not its `sourceElement` | a hook change: injected members answer `getNavigationElement` with `sourceElement` |
+| `testRenameOfAParameter` (passing; setter keeps `withN`) | scalac then wants `withCount` | a hook change that lets an injector say a member's name is derived from the source element's, or a rename participant in the demo plugin |
+| case `unrelatedAnnotation`, `scalac-only-error` | `@data` from another package is taken for the data-class annotation | nothing in the hook: the injector could compare the file's imports, or resolve the annotation, which risks re-entry |
+| case `finalKey`, `ide-only-error` | the IDE reports the override of a final `@key` member, scalac does so only in refchecks | a scalac run past typer, which needs stubs for what the plugin's later phases look up |
+| cases `pluginErrors`, `eventAuxiliaryConstructor`, `scalac-only-error` | errors that the compiler plugin reports itself | an annotator in the demo plugin; the hook adds members and reports nothing |
 
 #### Rename of a constructor parameter
 
@@ -466,18 +462,7 @@ One check of the kit's own remains: a member without a written type whose type i
 
 Before the plugin had the entry point, the kit's search for unresolved references found a mistake in the Optimus injector: the descriptor of `@node def generic[A](a: A): Int` was given the type `PropertyInfo1[Generic, A, Int]`, where `A` is not in scope. scalac has `PropertyInfo1[Generic, Any, Int]`, and `List[Any]` for a parameter of type `List[A]`; the injector now does the same (case `genericNode`).
 
-The annotator found no further mistake in the demo's injectors. It reports three things for text that scalac accepts when written in the class, which the kit filters by message (`knownFalsePositive`) and `testKnownLimitation_annotatorChecksThatDependOnWhereAMemberIsWritten` pins:
-
-```scala
-object Use { val s = new Asked(1).one }
-class Asked(a: Int, b: Int)
-// injected into Asked:
-override def toString: String = ""  // 'override' modifier is not allowed here
-final def one: Int = 1              // 'final' modifier is not allowed here
-def this(a: Int) = this(a, 0)       // Called constructor's definition must precede calling constructor's definition
-```
-
-A modifier is judged by the parent of the member, which for an injected member is not a template body. The constructor check compares the offset of the called constructor in the written file with the offset of `this(...)` in the injected text, so it appears whenever the class does not start near the top of its file.
+The annotator found no further mistake in the demo's injectors, and the kit filters none of its messages. `testModifiersAndConstructorsThatScalacAcceptAreNotReported` covers injected `override def`, `final def` and an auxiliary constructor in a class that is not at the top of its file; `testFunctionAndTupleTypesSeeMembersOfTheClass` covers `C => Int` and `(C, A)` over a nested class and a type alias of the class injected into. Both were wrong in snapshot `6bf6f67379`.
 
 Not covered by the entry point: the texts of `rewriteType`, `rewriteModifiers` and `rewriteConstructorParameters`.
 
