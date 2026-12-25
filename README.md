@@ -459,3 +459,7 @@ The build adds its own:
 -Ddemo.optimus.plugin.classpath=...   the entity plugin and what it needs; empty without a checkout
 -Ddemo.optimus.staging.classpath=...  its staging half, which must also be on the compilation classpath
 ```
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).
