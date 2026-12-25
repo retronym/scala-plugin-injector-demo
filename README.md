@@ -3,13 +3,22 @@
 A worked example for people who extend the Scala plugin for IntelliJ to understand a macro or compiler plugin of their own. It is a third-party IntelliJ plugin with a test kit, and it is here for four things:
 
 1. **Show how to use the existing extension point.** `SyntheticMembersInjector` is what the Scala plugin offers for code that a macro or compiler plugin generates. Two injectors use it: one for the `@data` macro annotation of [data-class](https://github.com/retronym/data-class), one for part of what the Optimus entity compiler plugin does to `@entity`, `@event` and `@embeddable` types. See [Writing an injector plugin](#writing-an-injector-plugin) and [Optimus: a compiler plugin as the second subject](#optimus-a-compiler-plugin-as-the-second-subject).
-2. **Motivate improvements to the extension point.** Everything the released hook cannot express for these two subjects is a repro with the IDE's actual answer, pinned by a test: [Limitations of the hook](#limitations-of-the-hook). Branch `extended-hook` of this repository is the same demo against a hook with more methods (PR 22 of retronym/intellij-scala), where most of those limitations are gone.
+2. **Motivate improvements to the extension point.** Everything the released hook cannot express for these two subjects is a repro with the IDE's actual answer, pinned by a test: [Limitations of the hook](#limitations-of-the-hook). Branch `extended-hook` of this repository is the same demo against a hook with more methods ([PR 22 of retronym/intellij-scala](https://github.com/retronym/intellij-scala/pull/22)), where most of those limitations are gone.
 3. **Show how to test such a plugin headlessly.** A test is one Scala file with its expectations in comments, given to both the IDE and real scalac, so the test fails when the IDE and the compiler disagree. No IDE window is opened. See [Writing a test](#writing-a-test).
 4. **Show how to choose test examples that reach the edge cases.** A call to a generated member from outside the class passes with almost any injector. See [Choosing cases](#choosing-cases) for the examples that found something, and why.
 
 Built against IntelliJ IDEA 2025.3 (build 253.33514.17) and the released Scala plugin 2025.3.41, with sbt-idea-plugin 5.1.0-RC5.
 
+## Related
+
+- [PR 22 of retronym/intellij-scala](https://github.com/retronym/intellij-scala/pull/22): the extended hook, what branch `extended-hook` builds against.
+- [Guide for extension maintainers](https://github.com/retronym/intellij-scala/blob/injector-hook-model/docs/ide-extensions/optimus-extension-guide.md): [the hook](https://github.com/retronym/intellij-scala/blob/injector-hook-model/docs/ide-extensions/optimus-extension-guide.md#2-the-hook), [rules for an injector](https://github.com/retronym/intellij-scala/blob/injector-hook-model/docs/ide-extensions/optimus-extension-guide.md#3-rules-for-an-injector) (laziness, re-entry), [testing](https://github.com/retronym/intellij-scala/blob/injector-hook-model/docs/ide-extensions/optimus-extension-guide.md#6-testing), [the debugger and code generated after typer](https://github.com/retronym/intellij-scala/blob/injector-hook-model/docs/ide-extensions/optimus-extension-guide.md#9-the-debugger-and-code-generated-after-typer).
+- [Timeline of platform and Scala plugin changes, 2025-26](https://github.com/retronym/intellij-scala/blob/injector-hook-model/docs/ide-extensions/timeline-2025-26.md): [timeline](https://github.com/retronym/intellij-scala/blob/injector-hook-model/docs/ide-extensions/timeline-2025-26.md#timeline), [by theme](https://github.com/retronym/intellij-scala/blob/injector-hook-model/docs/ide-extensions/timeline-2025-26.md#by-theme), [risks to an existing extension](https://github.com/retronym/intellij-scala/blob/injector-hook-model/docs/ide-extensions/timeline-2025-26.md#risks-to-an-existing-extension).
+- [`SyntheticMembersInjector`](https://github.com/retronym/intellij-scala/blob/injector-hook-model/scala/scala-impl/src/org/jetbrains/plugins/scala/lang/psi/impl/toplevel/typedef/SyntheticMembersInjector.scala), the hook itself, and [its tests](https://github.com/retronym/intellij-scala/tree/injector-hook-model/scala/scala-impl/test/org/jetbrains/plugins/scala/lang/macros) (the `SyntheticMembersInjector*Test` files).
+
 ## Writing a test
+
+The guide's view of this: [Testing](https://github.com/retronym/intellij-scala/blob/injector-hook-model/docs/ide-extensions/optimus-extension-guide.md#6-testing).
 
 A test is one Scala file. The expectations are comments in it, and the same file is given to the IDE and to real scalac. This is the whole of [explicitModifiers.scala](src/test/cases/dataclass/explicitModifiers.scala):
 
@@ -102,7 +111,7 @@ A case in which code outside the class calls a generated member passes with almo
 - **Nesting.** The annotated class inside an object or a class (`nestedInObject`, `nestedEntity`).
 - **More than errors.** Go to Declaration, Find Usages, Rename and completion have tests of their own in `DataClassCodeInsightTest`, because a member can resolve and type-check and still lead nowhere.
 
-Branch `extended-hook` adds checks for two more things: an injector that asks for a type while members are collected, and mistakes inside injected text.
+Branch `extended-hook` adds checks for two more things: an injector that asks for a type while members are collected (see [Rules for an injector](https://github.com/retronym/intellij-scala/blob/injector-hook-model/docs/ide-extensions/optimus-extension-guide.md#3-rules-for-an-injector)), and mistakes inside injected text.
 
 ## Running the tests
 
@@ -123,6 +132,8 @@ J=$HOME/.sdkman/candidates/java/21.0.12+1.1-tem; PATH=$J/bin:$PATH JAVA_HOME=$J 
 ```
 
 ## Writing an injector plugin
+
+The hook and its methods are described in the guide: [The hook](https://github.com/retronym/intellij-scala/blob/injector-hook-model/docs/ide-extensions/optimus-extension-guide.md#2-the-hook).
 
 Three pieces.
 
@@ -170,6 +181,8 @@ Things that are not obvious from the signature of the hook:
 - The logic of the macro has to be written a second time. For `@data` that is the rule for which prefixes of the parameter list get an `apply` overload, and the `apply`, `optionSetters` options of the annotation.
 
 ## Limitations of the hook
+
+The same gaps as the Optimus extension meets them: [The current workarounds and their cost](https://github.com/retronym/intellij-scala/blob/injector-hook-model/docs/ide-extensions/optimus-extension-guide.md#4-the-current-workarounds-and-their-cost).
 
 ### 1. A constructor parameter and the member injected for it are both in scope in the class body
 
