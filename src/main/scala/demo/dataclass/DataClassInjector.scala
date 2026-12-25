@@ -1,9 +1,12 @@
 package demo.dataclass
 
-import org.jetbrains.plugins.scala.lang.psi.api.base.ScAnnotation
+import com.intellij.psi.PsiElement
+import org.jetbrains.plugins.scala.lang.psi.api.base.{ScAnnotation, ScModifierList}
+import org.jetbrains.plugins.scala.lang.psi.api.statements.ScFunction
+import org.jetbrains.plugins.scala.lang.psi.api.toplevel.ScModifierListOwner
 import org.jetbrains.plugins.scala.lang.psi.api.expr.ScAssignment
 import org.jetbrains.plugins.scala.lang.psi.api.statements.params.{ScClassParameter, ScParameterClause}
-import org.jetbrains.plugins.scala.lang.psi.api.toplevel.typedef.{ScClass, ScObject, ScTypeDefinition}
+import org.jetbrains.plugins.scala.lang.psi.api.toplevel.typedef.{ScClass, ScMember, ScObject, ScTypeDefinition}
 import org.jetbrains.plugins.scala.lang.psi.impl.toplevel.typedef.SyntheticMembersInjector
 
 /**
@@ -36,10 +39,33 @@ final class DataClassInjector extends SyntheticMembersInjector {
     case _                                  => Nil
   }
 
+  /** The class is final. */
+  override def rewriteModifiers(owner: ScModifierListOwner, written: ScModifierList): Option[String] = owner match {
+    case DataClass(_) if !written.getText.split("\\s+").contains("final") => Some((written.getText + " final").trim)
+    case _ => None
+  }
+
+  /** The primary constructor has no default arguments; shorter argument lists go to the constructors injected below. */
+  override def rewriteConstructorParameters(source: ScClass): Option[String] = source match {
+    case DataClass(dc) => Some(dc.constructorWithoutDefaults)
+    case _             => None
+  }
+
+  /** A setter stands for the parameter it sets, and `apply` for the constructor. */
+  override def sourceElement(source: ScTypeDefinition, injected: ScMember): Option[PsiElement] = (source, injected) match {
+    case (DataClass(dc), f: ScFunction) if !f.isConstructor => dc.setterTarget(f.name)
+    case (obj: ScObject, f: ScFunction) if f.name == "apply" =>
+      obj.fakeCompanionClassOrCompanionClass match {
+        case DataClass(dc) => dc.constructor
+        case _             => None
+      }
+    case _ => None
+  }
+
   override def injectFunctions(source: ScTypeDefinition): Seq[String] = source match {
     case DataClass(dc) =>
       val fields = if (FieldsAs == "def") dc.plainParams.map(p => s"def ${p.name}: ${fieldType(p)} = $Rhs") else Nil
-      fields ++ dc.setters ++ dc.productMembers
+      fields ++ dc.setters ++ dc.productMembers ++ dc.shorterConstructors
     case obj: ScObject =>
       obj.fakeCompanionClassOrCompanionClass match {
         case DataClass(dc) if dc.generatesApply => dc.applyMethods
@@ -77,6 +103,25 @@ object DataClassInjector {
       annotation.constructorInvocation.args.toSeq.flatMap(_.exprs).collectFirst {
         case a: ScAssignment if a.leftExpression.getText == name => a.rightExpression.exists(_.getText == "true")
       }.getOrElse(default)
+
+    def constructor: Option[PsiElement] = clazz.constructor
+
+    def setterTarget(setter: String): Option[PsiElement] =
+      allParams.find(p => s"with${p.name.capitalize}" == setter)
+
+    private def clauseText(clause: ScParameterClause): String =
+      clause.unsafeClassParameters.map(p => s"${p.name}: ${paramType(p)}")
+        .mkString(if (clause.isImplicit) "(implicit " else "(", ", ", ")")
+
+    def constructorWithoutDefaults: String = clauses.map(clauseText).mkString
+
+    /** One constructor per shorter argument list that `@data` keeps valid, as for `apply`. */
+    def shorterConstructors: Seq[String] = splits.filter(_ < firstClause.size).map { n =>
+      val head      = firstClause.take(n).map(p => s"${p.name}: ${paramType(p)}").mkString("(", ", ", ")")
+      val arguments = (firstClause.take(n).map(_.name) ++ Seq.fill(firstClause.size - n)(Rhs)).mkString("(", ", ", ")")
+      val tail      = clauses.drop(1)
+      s"def this$head${tail.map(clauseText).mkString} = this$arguments${tail.map(_.unsafeClassParameters.map(_.name).mkString("(", ", ", ")")).mkString}"
+    }
 
     def generatesApply: Boolean = option("apply", default = true)
 

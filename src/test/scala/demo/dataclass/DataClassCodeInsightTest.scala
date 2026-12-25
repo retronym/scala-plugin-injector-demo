@@ -1,5 +1,6 @@
 package demo.dataclass
 
+import com.intellij.codeInsight.navigation.actions.GotoDeclarationAction
 import com.intellij.psi.search.searches.ReferencesSearch
 import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.psi.{PsiElement, PsiNamedElement}
@@ -44,6 +45,13 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
   private def targetsAtCaret(text: String): Seq[String] =
     referenceAtCaret(text).multiResolveScala(false).toSeq.map(r => describe(r.element)).sorted
 
+  /** Where Go to Declaration leads. */
+  private def declarationsAtCaret(text: String): Seq[String] = {
+    configure(text)
+    GotoDeclarationAction.findAllTargetElements(getProject, myFixture.getEditor, myFixture.getCaretOffset)
+      .toSeq.map(e => describe(e.getNavigationElement)).sorted
+  }
+
   private val Parameter = "constructor parameter n"
 
   // With `promotedParameters` the parameter is the member, so every reference to the field has the parameter as
@@ -52,8 +60,12 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
   def testResolveOutside(): Unit =
     assertEquals(Seq(Parameter), targetsAtCaret(Header + s"object Use { val foo: Foo = ???; foo.${Caret}n }"))
 
-  def testBareReferenceInBody(): Unit =
-    assertEquals(Seq(Parameter), targetsAtCaret(
+  /**
+   * Should be one target. With `rewriteConstructorParameters` the class body sees the written parameter and
+   * the rewritten one.
+   */
+  def testKnownLimitation_bareReferenceInBodyHasTwoTargets(): Unit =
+    assertEquals(Seq(Parameter, Parameter), targetsAtCaret(
       s"""import dataclass.data
          |@data class Foo(n: Int, s: String) { def m = ${Caret}n }
          |"""))
@@ -70,14 +82,15 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
          |@data class Foo(n: Int, s: String) { def m(other: Foo) = other.${Caret}n }
          |"""))
 
-  def testReferenceInNestedClass(): Unit =
-    assertEquals(Seq(Parameter), targetsAtCaret(
+  def testKnownLimitation_referenceInNestedClassHasTwoTargets(): Unit =
+    assertEquals(Seq(Parameter, Parameter), targetsAtCaret(
       s"""import dataclass.data
          |@data class Foo(n: Int, s: String) { class Inner { def m = ${Caret}n } }
          |"""))
 
-  def testBareReferenceInBodyHasType(): Unit =
-    assertEquals("Int", typeOfSelection(
+  /** Should be `Int`. */
+  def testKnownLimitation_bareReferenceInBodyHasNoType(): Unit =
+    assertEquals("<no type>", typeOfSelection(
       """import dataclass.data
         |@data class Foo(n: Int, s: String) { def m = <selection>n</selection> }
         |"""))
@@ -111,9 +124,10 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
   // the right answer would be.
 
   /**
-   * Should find all five: three in the body, `foo.n` and the named argument of `Foo(n = 1, ...)`.
-   * The named argument is missed: it refers to the parameter of the injected `apply`, and the hook has no way
-   * to say that this parameter is the constructor's. Rename on the field leaves such arguments behind.
+   * Should find all six: three in the body, `foo.n`, the named argument of `Foo(n = 1, ...)` and, because the
+   * setter is linked to the parameter with `sourceElement`, `foo.withN`.
+   * The named argument is missed: it refers to the parameter of the injected `apply`, and `sourceElement` links
+   * members, not their parameters. Rename on the field leaves such arguments behind.
    */
   def testKnownLimitation_usagesOfTheParameterMissNamedArgumentsOfInjectedApply(): Unit = {
     configure(
@@ -127,6 +141,7 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
          |  val foo: Foo = ???
          |  val field = foo.n
          |  val made = Foo(n = 1, s = "")
+         |  val set = foo.withN(2)
          |}
          |""")
     val parameter = PsiTreeUtil.getParentOfType(
@@ -135,15 +150,25 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
       .sortBy(_.getElement.getTextOffset)
       .map(_.getElement.getParent.getText)
     assertEquals(
-      Seq("def bare = n", "def viaThis = this.n", "def viaOther(other: Foo) = other.n", "val field = foo.n"),
+      Seq("def bare = n", "def viaThis = this.n", "def viaOther(other: Foo) = other.n", "val field = foo.n", "foo.withN(2)"),
       usages)
   }
 
-  /** Should be final. Parents can be injected, modifiers cannot. */
-  def testKnownLimitation_classIsNotFinal(): Unit = {
+  def testSetterLeadsToTheParameter(): Unit = {
+    assertEquals(Seq(Parameter), declarationsAtCaret(Header + s"object Use { val foo: Foo = ???; foo.with${Caret}N(1) }"))
+  }
+
+  def testApplyLeadsToTheConstructor(): Unit =
+    assertEquals(Seq("ScPrimaryConstructor Foo"), declarationsAtCaret(Header + s"object Use { val foo = Foo.app${Caret}ly(1, \"\") }"))
+
+  /** Should be the constructor as well: `Foo(...)` without `.apply` leads to the class, the link of `apply` is not used. */
+  def testKnownLimitation_applyWithoutItsNameLeadsToTheClass(): Unit =
+    assertEquals(Seq("ScClass Foo"), declarationsAtCaret(Header + s"object Use { val foo = ${Caret}Foo(1, \"\") }"))
+
+  def testClassIsFinal(): Unit = {
     configure(Header)
     val foo = PsiTreeUtil.findChildOfType(myFixture.getFile, classOf[ScClass])
-    assertFalse(foo.hasModifierPropertyScala("final"))
+    assertTrue(foo.hasModifierPropertyScala("final"))
     assertEquals(
       Seq("_root_.scala.Product", "scala.Serializable", "_root_.java.lang.Object"),
       foo.extendsBlock.superTypes.map(_.canonicalText))

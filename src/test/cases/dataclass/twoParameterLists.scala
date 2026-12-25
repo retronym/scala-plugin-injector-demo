@@ -1,7 +1,7 @@
 import dataclass.data
 
 @data class Foo(n: Int)(s: String) {
-  def text: String = s * n
+  def text: String = s * n  // ide-only-error: the written parameter and its rewritten copy are both in scope
 }
 
 object Use {

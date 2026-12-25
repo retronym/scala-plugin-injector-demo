@@ -7,7 +7,7 @@ object Use {
   val v2 = Foo(1, 2.0, "s", true)
   val v1_5 = Foo(1, 2.0, "s")  // error
   val viaNewV1 = new Foo(1, 2.0)
-  val viaNewV1_5 = new Foo(1, 2.0, "s")  // scalac-only-error: the hook cannot remove the default arguments of the primary constructor
+  val viaNewV1_5 = new Foo(1, 2.0, "s")  // error
   val s: String = v1.s
   val b: Boolean = v1.withB(true).b
 }
