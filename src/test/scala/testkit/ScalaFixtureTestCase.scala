@@ -137,7 +137,7 @@ abstract class ScalaFixtureTestCase(protected val config: KitConfig) extends Lig
     val written    = PsiTreeUtil.findChildrenOfType(myFixture.getFile, classOf[ScTypeDefinition]).asScala.toSeq
     val companions = written.flatMap(_.fakeCompanionModule)
     val owners     = written ++ companions
-    val annotator  = owners.flatMap(InjectedTextProblems.in).filterNot(knownFalsePositive).map(_.toString)
+    val annotator  = owners.flatMap(InjectedTextProblems.in).map(_.toString)
     val nothing = for {
       owner  <- owners
       member <- (owner.syntheticMethods ++ owner.syntheticMembers).distinct
@@ -145,19 +145,6 @@ abstract class ScalaFixtureTestCase(protected val config: KitConfig) extends Lig
     } yield s"injected into ${owner.name}: `${firstLine(member)}`: its type is Nothing and none is written"
     (annotator ++ nothing).distinct
   }
-
-  /**
-   * Annotator checks that depend on where a member is written, which injected text is not: a modifier is judged
-   * by the parent of the member, and an auxiliary constructor by its offset against the offset of the constructor
-   * it calls, which are offsets in two different files.
-   * scalac accepts the same text written in the class.
-   */
-  protected def knownFalsePositive(problem: InjectedTextProblems.Problem): Boolean =
-    problem.message.endsWith("modifier is not allowed here") ||
-      problem.message == "Called constructor's definition must precede calling constructor's definition"
-
-  protected def unfilteredInjectedTextProblems(owner: ScTypeDefinition): Seq[String] =
-    InjectedTextProblems.in(owner).map(_.toString)
 
   private def inferredNothing(member: ScMember): Boolean = member match {
     case f: ScFunction if !f.isConstructor => f.returnTypeElement.isEmpty && f.returnType.exists(_.isNothing)

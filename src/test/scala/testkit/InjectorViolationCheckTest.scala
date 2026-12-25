@@ -87,15 +87,10 @@ class InjectorViolationCheckTest extends ScalaFixtureTestCase(DataClassCases.Con
         "def this(a: Int) = this(a, 0)")
   }
 
-  def testKnownLimitation_annotatorChecksThatDependOnWhereAMemberIsWritten(): Unit = {
+  /** Checks of the annotator that go by where a member is written do not apply to injected text. */
+  def testModifiersAndConstructorsThatScalacAcceptAreNotReported(): Unit = {
     register(new InjectsValidText)
     assertEquals(Seq.empty, errorsIn("object Use { val s = new Asked(1).one }\nclass Asked(a: Int, b: Int)\n"))
-    val asked = PsiTreeUtil.findChildrenOfType(myFixture.getFile, classOf[ScTypeDefinition]).asScala.find(_.name == "Asked").get
-    assertEquals(
-      """InjectsValidText: 'override' modifier is not allowed here at `override` in `override def toString: String = ""`
-        |InjectsValidText: 'final' modifier is not allowed here at `final` in `final def one: Int = 1`
-        |InjectsValidText: Called constructor's definition must precede calling constructor's definition at `this` in `def this(a: Int) = this(a, 0)`""".stripMargin,
-      unfilteredInjectedTextProblems(asked).mkString("\n"))
     assertEquals(Seq.empty, injectedTextProblems())
   }
 
@@ -110,8 +105,7 @@ class InjectorViolationCheckTest extends ScalaFixtureTestCase(DataClassCases.Con
         "val qualified: Asked.C => Int = null")
   }
 
-  /** scalac gives `function` the type `Asked.C => Int` and `tuple` the type `(Asked.C, String)`. */
-  def testKnownLimitation_functionAndTupleTypesLoseMembersOfTheClass(): Unit = {
+  def testFunctionAndTupleTypesSeeMembersOfTheClass(): Unit = {
     register(new NamesMembersOfTheClass)
     assertEquals(Seq.empty, errorsIn("object Asked { type A = String; class C }\n"))
     val asked = PsiTreeUtil.findChildrenOfType(myFixture.getFile, classOf[ScTypeDefinition]).asScala.find(_.name == "Asked").get
@@ -119,8 +113,8 @@ class InjectorViolationCheckTest extends ScalaFixtureTestCase(DataClassCases.Con
     assertEquals(
       """local: Asked.C
         |applied: Asked.C => Int
-        |function: Any => Int
-        |tuple: (Any, Any)
+        |function: Asked.C => Int
+        |tuple: (Asked.C, Asked.A)
         |qualified: Asked.C => Int""".stripMargin,
       types.mkString("\n"))
     assertEquals(Seq.empty, injectedTextProblems())
