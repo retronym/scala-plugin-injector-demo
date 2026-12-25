@@ -1,5 +1,6 @@
 package demo.optimus
 
+import org.jetbrains.plugins.scala.lang.psi.api.base.types.{ScAnnotTypeElement, ScFunctionalTypeElement, ScParameterizedTypeElement, ScParenthesisedTypeElement, ScTupleTypeElement, ScTypeElement}
 import org.jetbrains.plugins.scala.lang.psi.api.base.{ScAnnotation, ScAnnotationsHolder}
 import org.jetbrains.plugins.scala.lang.psi.api.expr.{ScAssignment, ScExpression, ScParenthesisedExpr, ScReferenceExpression, ScThisReference, ScTuple}
 import org.jetbrains.plugins.scala.lang.psi.api.statements.params.{ScClassParameter, ScParameter}
@@ -47,7 +48,36 @@ final class OptimusInjector extends SyntheticMembersInjector {
         case Some(Storable(s)) => s.companionInfo ++ s.creationMethods ++ s.keyMethods
         case _                 => Nil
       }
-    case _ => asyncLazyVals(source)
+    case _ => asyncLazyVals(source).flatMap { case (name, tpe) =>
+      Seq(s"def $name: $tpe = $Rhs", s"def $name$$queued: $GraphPkg.NodeFuture[$tpe] = $Rhs")
+    }
+  }
+
+  /** `@async @givenAnyRuntimeEnv val x: T` outside an entity is replaced by `def x: T` and `def x$queued`. */
+  override def hiddenMembers(source: ScTypeDefinition): Set[String] = source match {
+    case _ if has(source, "entity") => Set.empty
+    case _                          => asyncLazyVals(source).map(_._1).toSet
+  }
+
+  /**
+   * A function type whose result is annotated `@node` is a `NodeFunctionN`, wherever it is written:
+   * `(A, B) => R @node`, or `Function2[A, B, R @node]`.
+   */
+  override def rewriteType(typeElement: ScTypeElement): Option[String] = typeElement match {
+    case fn: ScFunctionalTypeElement =>
+      fn.returnTypeElement.flatMap(nodeResult).map { result =>
+        val params = fn.paramTypeElement match {
+          case tuple: ScTupleTypeElement         => tuple.components.map(_.getText)
+          case ScParenthesisedTypeElement(inner) => Seq(inner.getText)
+          case single if single.getText.replaceAll("\\s", "") == "()" => Nil
+          case single                            => Seq(single.getText)
+        }
+        nodeFunction(params, result)
+      }
+    case applied: ScParameterizedTypeElement if FunctionN.matches(applied.typeElement.getText) =>
+      val arguments = applied.typeArgList.typeArgs
+      arguments.lastOption.flatMap(nodeResult).map(nodeFunction(arguments.init.map(_.getText), _))
+    case _ => None
   }
 
   override def injectMembers(source: ScTypeDefinition): Seq[String] = source match {
@@ -97,13 +127,25 @@ object OptimusInjector {
   private def isPrivateThis(member: ScModifierListOwner): Boolean =
     member.getModifierList.getText.replaceAll("\\s", "").contains("private[this]")
 
-  /** `@async @givenAnyRuntimeEnv val x: T` outside an entity also gets `x$queued`. */
-  private def asyncLazyVals(source: ScTypeDefinition): Seq[String] =
+  /** Name and written type of each `@async @givenAnyRuntimeEnv val`. */
+  private def asyncLazyVals(source: ScTypeDefinition): Seq[(String, String)] =
     source.extendsBlock.members.collect {
       case v: ScValue if has(v, "async") && has(v, "givenAnyRuntimeEnv") =>
-        for (name <- v.declaredNames; tpe <- v.typeElement.map(_.getText).toSeq)
-          yield s"def $name$$queued: $GraphPkg.NodeFuture[$tpe] = $Rhs"
+        for (name <- v.declaredNames; tpe <- v.typeElement.map(_.getText).toSeq) yield name -> tpe
     }.flatten
+
+  private val FunctionN  = """(?:_root_\.)?(?:scala\.)?Function\d+""".r
+  private val NodeSuffix = """@\s*(?:_root_\.)?(?:optimus\.platform\.)?node$""".r
+
+  /** `R` when the type element is `R @node`. */
+  private def nodeResult(result: ScTypeElement): Option[String] = result match {
+    case annotated: ScAnnotTypeElement if NodeSuffix.findFirstIn(annotated.getText).isDefined =>
+      Some(annotated.typeElement.getText)
+    case _ => None
+  }
+
+  private def nodeFunction(params: Seq[String], result: String): String =
+    s"$PlatformPkg.NodeFunction${params.size}[${(params :+ result).mkString(", ")}]"
 
   /** A val or def written in the body of a storable type, or a `val` constructor parameter. */
   private final case class Member(
@@ -122,7 +164,9 @@ object OptimusInjector {
 
   private def parameter(p: ScParameter): Parameter = {
     val tpe = p.typeElement.fold("_root_.scala.Any")(_.getText)
-    Parameter(p.name, if (p.isRepeatedParameter) s"$tpe*" else tpe, p.isDefaultParam)
+    // Not `isDefaultParam`: for a method parameter that looks at the overridden method, which needs the members
+    // of the class that are being computed when this runs.
+    Parameter(p.name, if (p.isRepeatedParameter) s"$tpe*" else tpe, p.getActualDefaultExpression.isDefined)
   }
 
   /** An `@entity` class, trait or object, or an `@event` class. */

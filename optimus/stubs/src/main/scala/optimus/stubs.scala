@@ -85,9 +85,10 @@ package optimus.platform {
   class Tweak
   class PropertyTweak[E, WhenT <: AnyRef] extends Tweak
 
-  trait NodeFunction0[+R] { def apply(): R }
-  trait NodeFunction1[-T1, +R] { def apply(v1: T1): R }
-  trait NodeFunction2[-T1, -T2, +R] { def apply(v1: T1, v2: T2): R }
+  // Two abstract methods each, as in the platform, so a function literal does not convert to one.
+  trait NodeFunction0[+R] { def apply(): R; def apply$queued(): NodeFuture[R] }
+  trait NodeFunction1[-T1, +R] { def apply(v1: T1): R; def apply$queued(v1: T1): NodeFuture[R] }
+  trait NodeFunction2[-T1, -T2, +R] { def apply(v1: T1, v2: T2): R; def apply$queued(v1: T1, v2: T2): NodeFuture[R] }
 
   object asNode {
     def apply[R](f: () => R): NodeFunction0[R] = ???

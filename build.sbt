@@ -133,7 +133,12 @@ lazy val root = project
       def path(fs: Seq[File]) = fs.map(_.getAbsolutePath).mkString(java.io.File.pathSeparator)
       val stubs = Def.task {
         val scalaLibrary = (optimusStubs / Compile / dependencyClasspath).value.map(_.data)
-        s"-Ddemo.optimus.library.classpath=${path(scalaLibrary :+ (optimusStubs / Compile / packageBin).value)}"
+        // The test IDE keeps indexes between runs and does not notice a jar that changed in place, so the jar it is
+        // given is named after its content.
+        val built  = (optimusStubs / Compile / packageBin).value
+        val hashed = target.value / "optimus-stubs" / s"optimus-stubs-${sbt.io.Hash.toHex(sbt.io.Hash(built)).take(12)}.jar"
+        if (!hashed.exists) { IO.delete(hashed.getParentFile); IO.copyFile(built, hashed) }
+        s"-Ddemo.optimus.library.classpath=${path(scalaLibrary :+ hashed)}"
       }
       if ((optimusCirrus.value / "optimus").isDirectory) Def.task {
         def isCompiler(f: File) = Seq("scala-compiler", "scala-reflect", "scala-library").exists(f.getName.startsWith)
