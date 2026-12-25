@@ -28,7 +28,7 @@ object ScalacDriver {
     settings.processArguments(options.toList, processAll = true)
     settings.usejavacp.value = false
     settings.classpath.value = classpath
-    settings.stopAfter.value = List("refchecks")
+    if (settings.stopAfter.value.isEmpty) settings.stopAfter.value = List("refchecks")
     settings.outputDirs.setSingleOutput(new VirtualDirectory("(memory)", None))
 
     val reporter = new StoreReporter(settings)

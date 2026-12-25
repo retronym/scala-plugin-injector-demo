@@ -1,0 +1,345 @@
+package demo.optimus
+
+import org.jetbrains.plugins.scala.lang.psi.api.base.{ScAnnotation, ScAnnotationsHolder}
+import org.jetbrains.plugins.scala.lang.psi.api.expr.{ScAssignment, ScExpression, ScParenthesisedExpr, ScReferenceExpression, ScThisReference, ScTuple}
+import org.jetbrains.plugins.scala.lang.psi.api.statements.params.{ScClassParameter, ScParameter}
+import org.jetbrains.plugins.scala.lang.psi.api.statements.{ScFunction, ScFunctionDefinition, ScValue}
+import org.jetbrains.plugins.scala.lang.psi.api.toplevel.ScModifierListOwner
+import org.jetbrains.plugins.scala.lang.psi.api.toplevel.typedef.{ScClass, ScObject, ScTrait, ScTypeDefinition}
+import org.jetbrains.plugins.scala.lang.psi.impl.toplevel.typedef.SyntheticMembersInjector
+
+/**
+ * Tells the Scala plugin about part of what the Optimus entity compiler plugin
+ * (https://github.com/morganstanley/optimus-cirrus, `entityplugin`) adds before and during typer:
+ * parents and companions of `@entity`, `@event` and `@embeddable` types, the companion's `apply` and
+ * `uniqueInstance`, the property descriptors on the companion, and the `@key` accessors.
+ *
+ * Like the compiler plugin's own pre-typer phase, it works from syntax alone: annotations are recognised by
+ * name, and a member's type is the type written in the source.
+ */
+final class OptimusInjector extends SyntheticMembersInjector {
+
+  import OptimusInjector._
+
+  override def needsCompanionObject(source: ScTypeDefinition): Boolean = source match {
+    case _: ScObject => false
+    case Storable(s) => true
+    case _           => isEmbeddable(source)
+  }
+
+  override def injectSupers(source: ScTypeDefinition): Seq[String] = source match {
+    case Storable(s)                     => s.parents
+    case _ if isEmbeddable(source)       => Seq(s"$StorablePkg.Embeddable")
+    case obj: ScObject =>
+      companionClass(obj) match {
+        case Some(Storable(s))             => Seq(s.companionParent)
+        case Some(c: ScTrait) if isEmbeddable(c) => Seq(s"$StorablePkg.EmbeddableTraitCompanionBase")
+        case Some(c) if isEmbeddable(c)    => Seq(s"$StorablePkg.EmbeddableCompanionBase")
+        case _                             => Nil
+      }
+    case _ => Nil
+  }
+
+  override def injectFunctions(source: ScTypeDefinition): Seq[String] = source match {
+    case Storable(s) => s.eventConstructors
+    case obj: ScObject =>
+      companionClass(obj) match {
+        case Some(Storable(s)) => s.companionInfo ++ s.creationMethods ++ s.keyMethods
+        case _                 => Nil
+      }
+    case _ => asyncLazyVals(source)
+  }
+
+  override def injectMembers(source: ScTypeDefinition): Seq[String] = source match {
+    case Storable(s) => s.validTime ++ (if (s.isObject) s.propertyInfos(suffix = "_info") else Nil)
+    case obj: ScObject =>
+      companionClass(obj) match {
+        case Some(Storable(s)) => s.propertyInfos(suffix = "") ++ s.keyInfos
+        case _                 => Nil
+      }
+    case _ => Nil
+  }
+}
+
+object OptimusInjector {
+
+  private val Rhs         = "_root_.scala.Predef.???"
+  private val PlatformPkg = "_root_.optimus.platform"
+  private val StorablePkg = "_root_.optimus.platform.storable"
+  private val GraphPkg    = "_root_.optimus.graph"
+  private val Support     = "_root_.optimus.graph.PluginSupport"
+  private val Instant     = "_root_.java.time.Instant"
+
+  /** As the compiler plugin does before namer: the bare name, or the name qualified with `optimus.platform`. */
+  private def annotation(owner: ScAnnotationsHolder, name: String): Option[ScAnnotation] =
+    owner.annotations.find { a =>
+      val text = a.typeElement.getText
+      text == name || text == s"optimus.platform.$name" || text == s"_root_.optimus.platform.$name"
+    }
+
+  private def has(owner: ScAnnotationsHolder, name: String): Boolean = annotation(owner, name).isDefined
+
+  private def flag(annotation: Option[ScAnnotation], name: String, default: Boolean = false): Boolean =
+    annotation.toSeq.flatMap(_.constructorInvocation.args.toSeq.flatMap(_.exprs)).collectFirst {
+      case a: ScAssignment if a.leftExpression.getText == name => a.rightExpression.exists(_.getText == "true")
+    }.getOrElse(default)
+
+  private def isEmbeddable(source: ScTypeDefinition): Boolean = has(source, "embeddable")
+
+  private def companionClass(obj: ScObject): Option[ScTypeDefinition] =
+    obj.fakeCompanionClassOrCompanionClass match {
+      case td: ScTypeDefinition => Some(td)
+      case _                    => None
+    }
+
+  private def isPrivateThis(member: ScModifierListOwner): Boolean =
+    member.getModifierList.getText.replaceAll("\\s", "").contains("private[this]")
+
+  /** `@async @givenAnyRuntimeEnv val x: T` outside an entity also gets `x$queued`. */
+  private def asyncLazyVals(source: ScTypeDefinition): Seq[String] =
+    source.extendsBlock.members.collect {
+      case v: ScValue if has(v, "async") && has(v, "givenAnyRuntimeEnv") =>
+        for (name <- v.declaredNames; tpe <- v.typeElement.map(_.getText).toSeq)
+          yield s"def $name$$queued: $GraphPkg.NodeFuture[$tpe] = $Rhs"
+    }.flatten
+
+  /** A val or def written in the body of a storable type, or a `val` constructor parameter. */
+  private final case class Member(
+    name: String,
+    holder: ScAnnotationsHolder with ScModifierListOwner,
+    isVal: Boolean,
+    isConstructorParam: Boolean,
+    paramTypes: Seq[String],
+    resultType: Option[String],
+    isGeneric: Boolean,
+    body: Option[ScExpression],
+  )
+
+  private final case class Parameter(name: String, tpe: String, hasDefault: Boolean)
+
+  private def parameter(p: ScParameter): Parameter = {
+    val tpe = p.typeElement.fold("_root_.scala.Any")(_.getText)
+    Parameter(p.name, if (p.isRepeatedParameter) s"$tpe*" else tpe, p.isDefaultParam)
+  }
+
+  /** An `@entity` class, trait or object, or an `@event` class. */
+  private final class Storable(val source: ScTypeDefinition, val isEvent: Boolean) {
+    val isObject: Boolean   = source.isInstanceOf[ScObject]
+    private val isTrait     = source.isInstanceOf[ScTrait]
+    private val isAbstract  = isTrait || source.hasModifierPropertyScala("abstract")
+    private val isStored    = isEvent || (has(source, "stored") && !isObject)
+    private val clazz       = Some(source).collect { case c: ScClass => c }
+
+    private val typeParams  = source.typeParameters
+    /** What a member signature calls the type: `Foo`, or `Foo[A, B]` inside a method that declares `A` and `B`. */
+    private val selfType    = source.name + (if (typeParams.isEmpty) "" else typeParams.map(_.name).mkString("[", ", ", "]"))
+    /** The type argument of descriptors: `Foo`, `Foo[_, _]`, or `Foo.type` for an object. */
+    private val entityType  =
+      if (isObject) s"${source.name}.type"
+      else source.name + (if (typeParams.isEmpty) "" else typeParams.map(_ => "_").mkString("[", ", ", "]"))
+    private val methodTypeParams =
+      if (typeParams.isEmpty) ""
+      else typeParams.map(_.getText.dropWhile(c => c == '+' || c == '-')).mkString("[", ", ", "]")
+
+    private val constructorParams: Seq[ScClassParameter] =
+      clazz.flatMap(_.constructor).toSeq.flatMap(_.parameterList.clauses).flatMap(_.unsafeClassParameters)
+
+    private val members: Seq[Member] = {
+      val fromConstructor = constructorParams.filter(p => p.isVal && !isPrivateThis(p)).map { p =>
+        Member(p.name, p, isVal = true, isConstructorParam = true, Nil, p.typeElement.map(_.getText), isGeneric = false, None)
+      }
+      val fromBody = source.extendsBlock.members.flatMap {
+        case v: ScValue if !isPrivateThis(v) =>
+          v.declaredNames.map(Member(_, v, isVal = true, isConstructorParam = false, Nil, v.typeElement.map(_.getText), isGeneric = false, None))
+        case f: ScFunction if !f.isConstructor =>
+          val body = Some(f).collect { case d: ScFunctionDefinition => d.body }.flatten
+          Seq(Member(f.name, f, isVal = false, isConstructorParam = false,
+            f.paramClauses.clauses.flatMap(_.parameters).map(parameter(_).tpe), f.returnTypeElement.map(_.getText),
+            f.typeParameters.nonEmpty, body))
+        case _ => Nil
+      }
+      fromConstructor ++ fromBody
+    }
+
+    private val keys: Seq[Member] =
+      if (isStored && clazz.isDefined) members.filter(m => has(m.holder, "key")) else Nil
+
+    // -- parents ----------------------------------------------------------------------------------
+
+    /**
+     * `Entity` and `BusinessEvent` leave members abstract that later compiler phases implement. The platform
+     * ships traits for IDE use that implement them, so that a concrete entity is not reported as incomplete.
+     */
+    def parents: Seq[String] = {
+      val contained = if (isEvent && flag(annotation(source, "event"), "contained")) Seq(s"$PlatformPkg.ContainedEvent") else Nil
+      val base      = if (isEvent) s"$PlatformPkg.BusinessEvent" else s"$StorablePkg.Entity"
+      val ideOnly =
+        if (isAbstract) Nil
+        else if (isEvent) Seq("_root_.intellij.only.DoNotUseIJCompileTimeEventInjectedImplementation")
+        else Seq("_root_.intellij.only.DoNotUseIJCompileTimeEntityInjectedImplementation")
+      (base +: contained) ++ ideOnly
+    }
+
+    def companionParent: String =
+      if (isEvent) s"$StorablePkg.EventCompanionBase[$entityType]"
+      else if (keys.nonEmpty) s"$StorablePkg.KeyedEntityCompanionBase[$entityType]"
+      else s"$StorablePkg.EntityCompanionBase[$entityType]"
+
+    /** `info` is abstract in the companion's parent until a later compiler phase. */
+    def companionInfo: Seq[String] =
+      if (isEvent) Seq(s"def info: $StorablePkg.EventInfo = $Rhs", s"final def projected: _root_.scala.Boolean = $Rhs")
+      else Seq(s"def info: _root_.optimus.entity.ClassEntityInfo = $Rhs")
+
+    // -- construction -----------------------------------------------------------------------------
+
+    private def constructors: Seq[Seq[(Seq[Parameter], Boolean)]] = clazz.toSeq.flatMap { c =>
+      val primary   = c.constructor.map(_.parameterList.clauses.map(cl => (cl.unsafeClassParameters.map(parameter), cl.isImplicit)))
+      val auxiliary = c.extendsBlock.members.collect {
+        case f: ScFunction if f.isConstructor => f.paramClauses.clauses.map(cl => (cl.parameters.map(parameter), cl.isImplicit))
+      }
+      primary.toSeq ++ auxiliary
+    }
+
+    private val validTimeParam = Parameter("validTime", Instant, hasDefault = true)
+
+    private def clausesText(clauses: Seq[(Seq[Parameter], Boolean)], withDefaults: Boolean): String =
+      clauses.map { case (params, isImplicit) =>
+        params.map(p => s"${p.name}: ${p.tpe}" + (if (p.hasDefault && withDefaults) s" = $Rhs" else ""))
+          .mkString(if (isImplicit) "(implicit " else "(", ", ", ")")
+      }.mkString
+
+    /** `apply` and `uniqueInstance` for each constructor of an entity, `uniqueInstance` alone for an event. */
+    def creationMethods: Seq[String] =
+      if (isAbstract) Nil
+      else constructors.flatMap { clauses =>
+        val all =
+          if (!isEvent) clauses
+          else clauses.headOption.map { case (params, isImplicit) => (params :+ validTimeParam, isImplicit) }.toSeq
+        val signature = s"$methodTypeParams${clausesText(if (all.isEmpty) Seq((Nil, false)) else all, withDefaults = true)}: $selfType = $Rhs"
+        (if (isEvent) Nil else Seq(s"def apply$signature")) :+ s"def uniqueInstance$signature"
+      }
+
+    /**
+     * The compiler plugin appends `validTime` to each constructor of an event. A constructor cannot be changed
+     * from here, so each one gets a sibling that takes the extra argument.
+     */
+    def eventConstructors: Seq[String] =
+      if (!isEvent || isAbstract) Nil
+      else constructors.flatMap(_.headOption).map { case (params, isImplicit) =>
+        // Without a default for `validTime`, so that a call that leaves it out still resolves to the written constructor.
+        val clause = clausesText(Seq((params :+ validTimeParam.copy(hasDefault = false), isImplicit)), withDefaults = true)
+        s"def this$clause = this(${params.map(_.name).mkString(", ")})"
+      }
+
+    def validTime: Seq[String] =
+      if (isEvent && !isAbstract) Seq(s"val validTime: $Instant = $Rhs") else Nil
+
+    // -- property descriptors ---------------------------------------------------------------------
+
+    private def isStoredProperty(m: Member): Boolean =
+      m.isVal && (isStored || has(m.holder, "stored")) && !has(m.holder, "transient") && !(isEvent && m.name == "validTime")
+
+    private def isNode(m: Member): Boolean = !isEvent && has(m.holder, "node")
+
+    private def descriptorType(m: Member): Option[String] = m.resultType.flatMap { result =>
+      val node    = annotation(m.holder, "node")
+      val indexed = annotation(m.holder, "indexed")
+      val event   = if (isEvent) "Event" else ""
+      if (m.isVal && (has(m.holder, "key") || flag(indexed, "unique"))) Some(s"$GraphPkg.${event}UniqueIndexPropertyInfo[$entityType, $result]")
+      else if (m.isVal && indexed.isDefined) Some(s"$GraphPkg.${event}IndexPropertyInfo[$entityType, $result]")
+      else if (isNode(m)) {
+        val hasTweakHandler = !m.isVal && members.exists(_.name == s"${m.name}_:=")
+        val tweakable       = flag(node, "tweak") && !hasTweakHandler && !m.isGeneric
+        val arguments       = (entityType +: m.paramTypes :+ result).mkString("[", ", ", "]")
+        Some(s"$GraphPkg.${if (tweakable) "Twk" else ""}PropertyInfo${m.paramTypes.size}$arguments")
+      }
+      else if (isStoredProperty(m)) Some(s"$GraphPkg.ReallyNontweakablePropertyInfo[$entityType, $result]")
+      else None
+    }
+
+    /**
+     * One descriptor per `@node` member and per stored val, named after the member. Members whose type is not
+     * written in the source are left out: giving them a descriptor means asking for an inferred type while the
+     * members of the companion are being computed.
+     */
+    def propertyInfos(suffix: String): Seq[String] =
+      members.filter(m => isNode(m) || isStoredProperty(m)).flatMap { m =>
+        descriptorType(m).map(tpe => s"val ${m.name}$suffix: $tpe = $Rhs")
+      }
+
+    // -- keys -------------------------------------------------------------------------------------
+
+    private final case class Key(member: Member, components: Seq[(String, String)]) {
+      val keyType: String = components.map(_._2) match {
+        case Seq()    => "_root_.scala.Unit"
+        case Seq(one) => one
+        case several  => several.mkString("(", ", ", ")")
+      }
+      private val arity1 = components.size == 1
+      def infoType(unique: Boolean): String = {
+        val base    = if (unique) "InferredMetaKey" else "InferredIndexInfo"
+        val ops     = if (isEvent) (if (unique) "" else "IndexFindEventOps") else if (unique) "EntityGetOps" else "IndexFindOps"
+        val applied = s"$Support.$base${if (arity1) "1" else ""}[$entityType, $keyType]"
+        if (ops.isEmpty) applied else s"$applied with $Support.$ops[$entityType, $keyType]"
+      }
+      def infoName: String = if (member.isVal) s"${member.name}$$keyInfo" else member.name
+      def params: String = components.map { case (name, tpe) => s"$name: $tpe" }.mkString("(", ", ", ")")
+    }
+
+    private def typeOf(name: String): Option[String] = members.find(m => m.isVal && m.name == name).flatMap(_.resultType)
+
+    /** The parameters of the accessors: the val itself, or the vals that the body of a key def names. */
+    private def key(m: Member): Option[Key] = {
+      def component(e: ScExpression): Option[String] = e match {
+        case r: ScReferenceExpression if r.qualifier.forall(_.isInstanceOf[ScThisReference]) => Some(r.refName)
+        case _ => None
+      }
+      val names: Option[Seq[String]] =
+        if (m.isVal) Some(Seq(m.name))
+        else m.body.map {
+          case p: ScParenthesisedExpr => p.innerElement.getOrElse(p)
+          case other                  => other
+        }.flatMap {
+          case t: ScTuple => Some(t.exprs.flatMap(component)).filter(_.size == t.exprs.size)
+          case e          => component(e).map(Seq(_))
+        }
+      names match {
+        case Some(ns) if ns.forall(typeOf(_).isDefined) => Some(Key(m, ns.map(n => n -> typeOf(n).get)))
+        case _ => m.resultType.map(tpe => Key(m, Seq(m.name -> tpe)))
+      }
+    }
+
+    private def indexed: Seq[(Key, Boolean)] =
+      if (!isStored || clazz.isEmpty) Nil
+      else members.flatMap { m =>
+        val index = annotation(m.holder, "indexed")
+        if (has(m.holder, "key")) key(m).map(_ -> true)
+        else if (index.isDefined) key(m).map(_ -> flag(index, "unique"))
+        else None
+      }
+
+    /** The index descriptors on the companion; the one for a `@key` also implements the parent's `$keyInfo`. */
+    def keyInfos: Seq[String] =
+      indexed.map { case (k, unique) => s"val ${k.infoName}: ${k.infoType(unique)} = $Rhs" } ++
+        keys.headOption.filterNot(_ => isEvent).flatMap(key).map { k =>
+          s"val $$keyInfo: _root_.optimus.entity.IndexInfo[$entityType, ${k.keyType}] = $Rhs"
+        }
+
+    def keyMethods: Seq[String] = keys.headOption.flatMap(key).toSeq.flatMap { k =>
+      Seq(
+        s"def makeKey${k.params}: $StorablePkg.Key[$entityType] = $Rhs",
+        s"def get${k.params}: $entityType = $Rhs",
+        s"def get$$queued${k.params}: $GraphPkg.NodeFuture[$entityType] = $Rhs",
+        s"def getOption${k.params}: _root_.scala.Option[$entityType] = $Rhs",
+        s"def getOption$$queued${k.params}: $GraphPkg.NodeFuture[_root_.scala.Option[$entityType]] = $Rhs",
+      )
+    }
+  }
+
+  private object Storable {
+    def unapply(source: ScTypeDefinition): Option[Storable] =
+      if (has(source, "entity")) Some(new Storable(source, isEvent = false))
+      else if (has(source, "event") && source.isInstanceOf[ScClass]) Some(new Storable(source, isEvent = true))
+      else None
+  }
+}

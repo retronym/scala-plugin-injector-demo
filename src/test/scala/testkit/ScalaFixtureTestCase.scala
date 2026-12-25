@@ -26,6 +26,7 @@ import scala.jdk.CollectionConverters._
  * @param libraryJars    the module classpath in the IDE and the classpath for scalac; must contain scala-library
  * @param scalacJars     scala-compiler and what it needs, plus `testkit.ScalacDriver`; empty to skip scalac
  * @param scalacOptions  for example `-Ymacro-annotations` or `-Xplugin:...`
+ * @param scalacOnlyJars more classpath for scalac alone, for example what a compiler plugin looks up by name
  * @param supportSources Scala sources added to the IDE project next to each case, for example stubs of a
  *                       library that is not available as a jar
  */
@@ -33,10 +34,11 @@ final case class KitConfig(
   libraryJars: Seq[Path],
   scalacJars: Seq[Path] = Nil,
   scalacOptions: Seq[String] = Nil,
+  scalacOnlyJars: Seq[Path] = Nil,
   supportSources: Seq[Path] = Nil,
 ) {
   lazy val scalac: Option[Scalac] =
-    if (scalacJars.isEmpty) None else Some(new Scalac(scalacJars, libraryJars, scalacOptions))
+    if (scalacJars.isEmpty) None else Some(new Scalac(scalacJars, libraryJars ++ scalacOnlyJars, scalacOptions))
 
   private[testkit] lazy val descriptor: LightProjectDescriptor = new ScalaFixtureTestCase.Descriptor(this)
 }
