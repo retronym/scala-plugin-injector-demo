@@ -373,7 +373,7 @@ What stands out against `@data`: most of what this plugin does before typer is a
 
 ## With the extended hook
 
-This branch (`extended-hook`) builds against a snapshot of the Scala plugin whose `SyntheticMembersInjector` has more methods (retronym/intellij-scala PR 22, commit `571b93a35f`), instead of the released plugin. `scalaPluginDir` in [build.sbt](build.sbt) names the packaged plugin directory; the environment variable `SCALA_PLUGIN_DIR` overrides it. The sections above describe the released hook and are kept as written; this section says what changed. All suites pass against the snapshot.
+This branch (`extended-hook`) builds against a snapshot of the Scala plugin whose `SyntheticMembersInjector` has more methods (retronym/intellij-scala PR 22, commit `6bf6f67379`), instead of the released plugin. `scalaPluginDir` in [build.sbt](build.sbt) names the packaged plugin directory; the environment variable `SCALA_PLUGIN_DIR` overrides it. The sections above describe the released hook and are kept as written; this section says what changed. All suites pass against the snapshot.
 
 | New method | `@data` | Optimus |
 |---|---|---|
@@ -419,18 +419,19 @@ Rows not listed are unchanged from the table above (1 to 4, 15, 20 to 22 and 25)
 
 ### What still disagrees with scalac
 
-#### A nested class is not in scope inside a block of an injected member
+#### A function or tuple type over a member of the class is read with `Any`
 
 ```scala
-object O { class C }
+object O { type A = String; class C }
 // injected into O:
-val a: C = ???                    // resolves
-val d = (null: C)                 // resolves
-val c = { val x: C = null; 1 }    // `C` does not resolve
-val g = { val x: O.C = null; 1 }  // resolves
+val local = { val c: C = null; c }      // O.C
+val applied: Function1[C, Int] = null   // O.C => Int
+val function: C => Int = null           // Any => Int; scalac: O.C => Int
+val tuple: (C, A) = null                // (Any, Any); scalac: (O.C, String)
+val qualified: O.C => Int = null        // O.C => Int
 ```
 
-Inside a block in the body of an injected val, a bare reference to a class nested in the same object does not resolve; in the val's type, in an ascription, or qualified it does, and so does a top-level class. scalac has no such text to compile, but the same text written in `O` compiles. It showed as `Outer.Inner_inferred: PropertyInfo0[Any, Nothing]` for a lazily typed descriptor, and the check on injected text named the reference. The injector qualifies the type from the top-level object. Not pinned by a test of its own; removing the qualifier in `nestedPropertyInfos` makes `nestedEntity` fail.
+In injected text, `=>` and tuple syntax over a bare name that is a member of the class injected into (a nested class, a type alias) give `Any` in its place. A type parameter of the class, a top-level class, the applied form `Function1[C, Int]` and a qualified name are read correctly. The annotator reports nothing for `function` and `tuple`; where such a type meets a lambda, as in `{ def info[R](member: Inner => R) = ???; info((entity: Inner) => entity.x) }`, it says `Type mismatch, expected: Any, actual: Inner`. A local definition inside an injected member does see the members of the class since `6bf6f67379` (`local` above), so this is what the qualifier in `nestedPropertyInfos` is still needed for: without it `nestedEntity` fails with `Outer.Inner_inferred: PropertyInfo0[Outer.Inner, Nothing]`. Pinned by `testKnownLimitation_functionAndTupleTypesLoseMembersOfTheClass`.
 
 #### Rename of a constructor parameter
 
@@ -459,33 +460,26 @@ For a `@key val` or `@indexed val` the same pipeline reports nothing when a subc
 
 ### Checks on injected text
 
-The annotator runs on files, and injected text is in none, so the IDE shows no error for a mistake in it. On a case file the kit now takes every type definition and its companion, written or created by `needsCompanionObject`, collects `syntheticMethods`, `syntheticMembers` and `syntheticTypeDefinitions`, and fails the case when
+The annotator runs on files, and injected text is in none, so the IDE shows no error for a mistake in it. On a case file the kit takes every type definition and its companion, written or created by `needsCompanionObject`, and fails the case on anything that `InjectedTextProblems.in(source)` returns: the errors of the plugin's annotator over `syntheticMethods`, `syntheticMembers` and `syntheticTypeDefinitions`, each with the injector, the member, the range and the message. That covers unresolved references, type mismatches and wrong argument lists. [InjectorViolationCheckTest](src/test/scala/testkit/InjectorViolationCheckTest.scala) shows what is reported for `val typo = (???: Int).toString`, `val unknown: Missing = ???`, `val mismatch: Int = ""`, `def arity = fine.substring()` and an injected `trait Inner { def broken: Missing }`, and that `val fine = (??? : Int).toString` is not.
 
-- a reference inside one of them does not resolve (the innermost, first one is reported),
-- a member's type cannot be computed, or
-- a member without a written type has the type `Nothing`, which is what a body with an error is given.
+One check of the kit's own remains: a member without a written type whose type is `Nothing`, such as `val unfinished = ???`. That is not an error to the annotator, and callers of such a member get `Nothing`. It reports nothing for the demo's injectors.
 
-[InjectorViolationCheckTest](src/test/scala/testkit/InjectorViolationCheckTest.scala) shows that `val typo = (???: Int).toString` and `val unknown: Missing = ???` are reported and `val fine = (??? : Int).toString` is not.
+Before the plugin had the entry point, the kit's search for unresolved references found a mistake in the Optimus injector: the descriptor of `@node def generic[A](a: A): Int` was given the type `PropertyInfo1[Generic, A, Int]`, where `A` is not in scope. scalac has `PropertyInfo1[Generic, Any, Int]`, and `List[Any]` for a parameter of type `List[A]`; the injector now does the same (case `genericNode`).
 
-On its first run the check found a mistake in the Optimus injector: the descriptor of `@node def generic[A](a: A): Int` was given the type `PropertyInfo1[Generic, A, Int]`, where `A` is not in scope. scalac has `PropertyInfo1[Generic, Any, Int]`, and `List[Any]` for a parameter of type `List[A]`; the injector now does the same (case `genericNode`).
-
-What this cannot see from outside the Scala plugin: type mismatches, wrong argument lists and missing implicits inside injected text, because those are found by the annotator and not by resolving. The kit would replace its own check by one call if the plugin offered this at test time:
+The annotator found no further mistake in the demo's injectors. It reports three things for text that scalac accepts when written in the class, which the kit filters by message (`knownFalsePositive`) and `testKnownLimitation_annotatorChecksThatDependOnWhereAMemberIsWritten` pins:
 
 ```scala
-object SyntheticMembersInjector {
-  /** What the annotator reports, at severity ERROR, inside the members injected into `source`. */
-  def problemsInInjected(source: ScTypeDefinition): Seq[InjectedProblem]
-
-  final case class InjectedProblem(
-    injector: SyntheticMembersInjector, // whose text it is
-    member: ScMember,                   // the injected member, for its text
-    range: TextRange,                   // within member.getText
-    message: String,                    // as the annotator words it
-  )
-}
+object Use { val s = new Asked(1).one }
+class Asked(a: Int, b: Int)
+// injected into Asked:
+override def toString: String = ""  // 'override' modifier is not allowed here
+final def one: Int = 1              // 'final' modifier is not allowed here
+def this(a: Int) = this(a, 0)       // Called constructor's definition must precede calling constructor's definition
 ```
 
-`source` is a class, trait or object, written or the companion created by `needsCompanionObject`; the result covers `syntheticMethods`, `syntheticMembers`, `syntheticTypeDefinitions` and injected constructors, and the texts of `rewriteType` and `rewriteConstructorParameters` if they can be reached the same way. The kit calls it for every type definition of the case file and its companion and prints `injector`, the member's first line and `message`. A member whose inferred type is `Nothing` because of an error would then be reported by its cause.
+A modifier is judged by the parent of the member, which for an injected member is not a template body. The constructor check compares the offset of the called constructor in the written file with the offset of `this(...)` in the injected text, so it appears whenever the class does not start near the top of its file.
+
+Not covered by the entry point: the texts of `rewriteType`, `rewriteModifiers` and `rewriteConstructorParameters`.
 
 ### What went wrong on the way
 
