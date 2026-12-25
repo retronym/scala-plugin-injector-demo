@@ -3,10 +3,10 @@ package demo.dataclass
 import org.junit.Assert._
 
 /**
- * The three ways the hook offers to make a constructor parameter a member, and what each one costs.
+ * The ways to make a constructor parameter a member, and what each one costs.
  *
- * None of them gives a clean file both inside and outside the class, which is the central limitation
- * of the hook for annotations like `@data`.
+ * The three that the released hook offers each leave errors either inside or outside the class.
+ * `promotedParameters` of the extended hook leaves none.
  */
 class FieldStrategyTest extends testkit.ScalaFixtureTestCase(DataClassCases.Config) {
 
@@ -44,6 +44,9 @@ class FieldStrategyTest extends testkit.ScalaFixtureTestCase(DataClassCases.Conf
     assertEquals("outside", outside.mkString("\n"), errorsIn(Outside).mkString("\n"))
     assertEquals("inside", inside.mkString("\n"), errorsIn(Inside).mkString("\n"))
   }
+
+  /** `promotedParameters`: the parameter itself is the member, as in a case class. */
+  def testPromoted(): Unit = check("promote", outside = Nil, inside = Nil)
 
   /** `injectMembers("val n: Int = ???")`: right from outside, qualified references from the body are broken. */
   def testInjectedVal(): Unit = check("val", outside = Nil, inside = BrokenInside)

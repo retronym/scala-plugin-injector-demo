@@ -25,7 +25,12 @@ final class DataClassInjector extends SyntheticMembersInjector {
     case _            => Nil
   }
 
-  /** A constructor parameter without `val` becomes a public `val`. */
+  /** A constructor parameter without `val` becomes a public `val`, as in a case class. */
+  override def promotedParameters(source: ScClass): Set[String] = source match {
+    case DataClass(dc) if FieldsAs == "promote" => dc.plainParams.map(_.name).toSet
+    case _                                      => Set.empty
+  }
+
   override def injectMembers(source: ScTypeDefinition): Seq[String] = source match {
     case DataClass(dc) if FieldsAs == "val" => dc.plainParams.map(p => s"val ${p.name}: ${fieldType(p)} = $Rhs")
     case _                                  => Nil
@@ -49,13 +54,13 @@ object DataClassInjector {
   private val Rhs = "_root_.scala.Predef.???"
 
   /**
-   * How a plain constructor parameter is surfaced as a member: "val" (through `injectMembers`),
-   * "def" (through `injectFunctions`) or "none". The tests run against "val"; the others exist to
-   * compare what each entry point of the hook can express.
+   * How a plain constructor parameter is surfaced as a member: "promote" (through `promotedParameters`, which
+   * the released Scala plugin does not have), "val" (through `injectMembers`), "def" (through `injectFunctions`)
+   * or "none". The tests run against "promote"; the others exist to compare what each entry point can express.
    */
   private[dataclass] val FieldsAsProperty = "demo.dataclass.fields"
 
-  private def FieldsAs: String = System.getProperty(FieldsAsProperty, "val")
+  private def FieldsAs: String = System.getProperty(FieldsAsProperty, "promote")
 
   private final class DataClass(clazz: ScClass, annotation: ScAnnotation) {
     private val clauses: Seq[ScParameterClause] =

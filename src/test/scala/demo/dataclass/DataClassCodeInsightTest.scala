@@ -44,69 +44,59 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
   private def targetsAtCaret(text: String): Seq[String] =
     referenceAtCaret(text).multiResolveScala(false).toSeq.map(r => describe(r.element)).sorted
 
-  private val InjectedVal = "injected ScReferencePattern n"
-  private val Parameter   = "constructor parameter n"
+  private val Parameter = "constructor parameter n"
+
+  // With `promotedParameters` the parameter is the member, so every reference to the field has the parameter as
+  // its one target, inside the class and outside.
 
   def testResolveOutside(): Unit =
-    assertEquals(Seq(InjectedVal), targetsAtCaret(Header + s"object Use { val foo: Foo = ???; foo.${Caret}n }"))
+    assertEquals(Seq(Parameter), targetsAtCaret(Header + s"object Use { val foo: Foo = ???; foo.${Caret}n }"))
 
-  // -- known limitations --------------------------------------------------------------------------
-  //
-  // Each of these asserts what the IDE does today, which is not what scalac does. The comment says what
-  // the right answer would be.
-
-  /** Should be one target. The parameter and the member injected for it are both in scope in the body. */
-  def testKnownLimitation_bareReferenceInBodyHasTwoTargets(): Unit =
-    assertEquals(Seq(Parameter, InjectedVal), targetsAtCaret(
+  def testBareReferenceInBody(): Unit =
+    assertEquals(Seq(Parameter), targetsAtCaret(
       s"""import dataclass.data
          |@data class Foo(n: Int, s: String) { def m = ${Caret}n }
          |"""))
 
-  def testKnownLimitation_thisQualifiedReferenceInBodyHasTwoTargets(): Unit =
-    assertEquals(Seq(Parameter, InjectedVal), targetsAtCaret(
+  def testThisQualifiedReferenceInBody(): Unit =
+    assertEquals(Seq(Parameter), targetsAtCaret(
       s"""import dataclass.data
          |@data class Foo(n: Int, s: String) { def m = this.${Caret}n }
          |"""))
 
-  def testKnownLimitation_otherInstanceReferenceInBodyHasTwoTargets(): Unit =
-    assertEquals(Seq(Parameter, InjectedVal), targetsAtCaret(
+  def testOtherInstanceReferenceInBody(): Unit =
+    assertEquals(Seq(Parameter), targetsAtCaret(
       s"""import dataclass.data
          |@data class Foo(n: Int, s: String) { def m(other: Foo) = other.${Caret}n }
          |"""))
 
-  def testKnownLimitation_referenceInNestedClassHasTwoTargets(): Unit =
-    assertEquals(Seq(Parameter, InjectedVal), targetsAtCaret(
+  def testReferenceInNestedClass(): Unit =
+    assertEquals(Seq(Parameter), targetsAtCaret(
       s"""import dataclass.data
          |@data class Foo(n: Int, s: String) { class Inner { def m = ${Caret}n } }
          |"""))
 
-  /** Should be `Int`. With two targets the reference has no type. */
-  def testKnownLimitation_bareReferenceInBodyHasNoType(): Unit =
-    assertEquals("<no type>", typeOfSelection(
+  def testBareReferenceInBodyHasType(): Unit =
+    assertEquals("Int", typeOfSelection(
       """import dataclass.data
         |@data class Foo(n: Int, s: String) { def m = <selection>n</selection> }
         |"""))
 
-  /** Should offer each field once. */
-  def testKnownLimitation_completionInBodyOffersEachFieldTwice(): Unit = {
+  def testCompletionInBodyOffersEachFieldOnce(): Unit = {
     val names = completionsAt(
       s"""import dataclass.data
          |@data class Foo(count: Int, s: String) { def m = this.$Caret }
          |""")
     assertEquals(
-      Seq("count", "count", "s", "s", "withCount", "withS"),
+      Seq("count", "s", "withCount", "withS"),
       names.filter(Set("count", "s", "withCount", "withS", "copy")).sorted)
   }
 
-  /**
-   * Should be the constructor parameter `n`. The reference from outside resolves to the injected member,
-   * which is not in the file; the hook has no way to say that the member is the parameter.
-   */
-  def testKnownLimitation_fieldReferenceFromOutsideDoesNotLeadToTheParameter(): Unit = {
+  def testFieldReferenceFromOutsideLeadsToTheParameter(): Unit = {
     val reference = referenceAtCaret(Header + s"object Use { val foo: Foo = ???; foo.${Caret}n }")
     val target    = reference.resolve()
-    assertEquals(InjectedVal, describe(target))
-    assertEquals(s"not in a file: $InjectedVal", describeNavigation(target.getNavigationElement))
+    assertEquals(Parameter, describe(target))
+    assertTrue(describeNavigation(target.getNavigationElement), target.getNavigationElement.isPhysical)
   }
 
   private def describeNavigation(element: PsiElement): String = element match {
@@ -115,11 +105,17 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
     case _ => s"not in a file: ${describe(element)}"
   }
 
+  // -- known limitations --------------------------------------------------------------------------
+  //
+  // Each of these asserts what the IDE does today, which is not what scalac does. The comment says what
+  // the right answer would be.
+
   /**
    * Should find all five: three in the body, `foo.n` and the named argument of `Foo(n = 1, ...)`.
-   * Find Usages and Rename on the parameter therefore miss every use of the field from outside the class.
+   * The named argument is missed: it refers to the parameter of the injected `apply`, and the hook has no way
+   * to say that this parameter is the constructor's. Rename on the field leaves such arguments behind.
    */
-  def testKnownLimitation_usagesOfTheParameterMissUsesFromOutside(): Unit = {
+  def testKnownLimitation_usagesOfTheParameterMissNamedArgumentsOfInjectedApply(): Unit = {
     configure(
       s"""import dataclass.data
          |@data class Foo(${Caret}n: Int, s: String) {
@@ -127,14 +123,20 @@ class DataClassCodeInsightTest extends testkit.ScalaFixtureTestCase(DataClassCas
          |  def viaThis = this.n
          |  def viaOther(other: Foo) = other.n
          |}
-         |object Use { val foo: Foo = ???; foo.n; Foo(n = 1, s = "") }
+         |object Use {
+         |  val foo: Foo = ???
+         |  val field = foo.n
+         |  val made = Foo(n = 1, s = "")
+         |}
          |""")
     val parameter = PsiTreeUtil.getParentOfType(
       myFixture.getFile.findElementAt(myFixture.getCaretOffset), classOf[ScClassParameter], false)
     val usages = ReferencesSearch.search(parameter).findAll().asScala.toSeq
       .sortBy(_.getElement.getTextOffset)
       .map(_.getElement.getParent.getText)
-    assertEquals(Seq("def bare = n", "def viaThis = this.n", "def viaOther(other: Foo) = other.n"), usages)
+    assertEquals(
+      Seq("def bare = n", "def viaThis = this.n", "def viaOther(other: Foo) = other.n", "val field = foo.n"),
+      usages)
   }
 
   /** Should be final. Parents can be injected, modifiers cannot. */
